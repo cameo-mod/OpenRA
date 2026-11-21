@@ -557,9 +557,11 @@ namespace OpenRA.Mods.Common.Traits
 
 			addActorPosition.Clear();
 
-			// Callbacks can add or remove triggers. Snapshot each phase in the existing
-			// dictionary order and skip IDs removed before their turn. A trigger added
-			// during its own phase is visited on the next tick.
+			// Callbacks can add or remove triggers. Snapshot each phase in the dictionary's
+			// enumeration order at the start of the phase (the same order the pre-fix loop used;
+			// it is not strictly insertion order once entries have been removed and re-added)
+			// and skip IDs removed before their turn. A trigger added during its own phase is
+			// visited on the next tick.
 			cellTriggerSnapshot.Clear();
 			cellTriggerSnapshot.AddRange(cellTriggers);
 			foreach (var t in cellTriggerSnapshot)

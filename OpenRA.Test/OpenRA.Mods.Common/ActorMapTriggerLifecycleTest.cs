@@ -89,6 +89,9 @@ namespace OpenRA.Test
 			});
 			removed = map.AddCellTrigger([], null, _ => Assert.Fail("Removed trigger fired."));
 			AddCurrentActor(Trigger(map, "cellTriggers", first), ActorStub());
+
+			// The removed trigger has a stale actor too, so a tick of it would run its failing exit callback.
+			AddCurrentActor(Trigger(map, "cellTriggers", removed), ActorStub());
 			Tick(map);
 			Assert.That(((IDictionary)Get(map, "cellTriggers")).Contains(removed), Is.False);
 			Assert.That((bool)Get(Trigger(map, "cellTriggers", added), "Dirty"), Is.True);
@@ -109,12 +112,17 @@ namespace OpenRA.Test
 				map.RemoveProximityTrigger(removed);
 				added = map.AddProximityTrigger(WPos.Zero, WDist.Zero, WDist.Zero, null, null);
 			});
-			removed = map.AddProximityTrigger(WPos.Zero, WDist.Zero, WDist.Zero, null, null);
+			var removedExits = 0;
+			removed = map.AddProximityTrigger(WPos.Zero, WDist.Zero, WDist.Zero, null, _ => removedExits++);
 			var survivor = map.AddProximityTrigger(WPos.Zero, WDist.Zero, WDist.Zero, null, _ => calls.Add("survivor"));
 			AddCurrentActor(Trigger(map, "proximityTriggers", first), ActorStub());
+			AddCurrentActor(Trigger(map, "proximityTriggers", removed), ActorStub());
 			AddCurrentActor(Trigger(map, "proximityTriggers", survivor), ActorStub());
 			Tick(map);
 			Assert.That(calls, Is.EqualTo(new[] { "first", "survivor" }));
+
+			// Removal disposes the trigger once (its stale actor exits then); the tick must not exit it again.
+			Assert.That(removedExits, Is.EqualTo(1));
 			Assert.That(((IDictionary)Get(map, "proximityTriggers")).Contains(removed), Is.False);
 			Assert.That((bool)Get(Trigger(map, "proximityTriggers", added), "Dirty"), Is.True);
 			Tick(map);
