@@ -116,8 +116,21 @@ namespace OpenRA.Mods.Common.LoadScreens
 			var resolution = Game.Renderer.Resolution;
 			if ((resolution.Width < minResolution.Width || resolution.Height < minResolution.Height) && Game.Settings.Graphics.UIScale > 1.0f)
 			{
-				graphicSettings.UIScale = 1.0f;
-				Game.Renderer.SetUIScale(1.0f);
+				// Step down to the largest standard scale that still fits (the default is 1.5)
+				var nativeWidth = (float)Game.Renderer.NativeResolution.Width;
+				var nativeHeight = (float)Game.Renderer.NativeResolution.Height;
+				var scale = 1.0f;
+				foreach (var s in new[] { 1.5f, 1.25f })
+				{
+					if (s < graphicSettings.UIScale && nativeWidth / s >= minResolution.Width && nativeHeight / s >= minResolution.Height)
+					{
+						scale = s;
+						break;
+					}
+				}
+
+				graphicSettings.UIScale = scale;
+				Game.Renderer.SetUIScale(scale);
 			}
 
 			// Saved settings may have been invalidated by a hardware change
