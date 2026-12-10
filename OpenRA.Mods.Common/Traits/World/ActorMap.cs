@@ -778,6 +778,10 @@ namespace OpenRA.Mods.Common.Traits
 			}
 		}
 
+		internal static bool IsWithinProximity(Map map, WPos origin, WPos target, long rangeSquared, long verticalRangeSquared)
+			=> (target - origin).HorizontalLengthSquared < rangeSquared
+				&& (verticalRangeSquared == 0 || map.DistanceAboveTerrain(target).LengthSquared <= verticalRangeSquared);
+
 		// PERF: Non-allocating equivalent of ActorsInBox(position ± range).Where(within range),
 		// used by the ProximityTrigger hot path. Iterates bins in the SAME order as ActorsInBox and
 		// applies the same box + horizontal-range + vertical-range filters inline, adding to the
@@ -795,7 +799,6 @@ namespace OpenRA.Mods.Common.Traits
 			var region = BinRectangleCoveringWorldArea(left, top, right, bottom);
 
 			var rangeSq = range.LengthSquared;
-			var checkVRange = vRange.Length != 0;
 			var vRangeSq = vRange.LengthSquared;
 
 			for (var row = region.Top; row <= region.Bottom; row++)
@@ -811,13 +814,8 @@ namespace OpenRA.Mods.Common.Traits
 						if (left > c.X || c.X > right || top > c.Y || c.Y > bottom)
 							continue;
 
-						if ((c - position).HorizontalLengthSquared >= rangeSq)
-							continue;
-
-						if (checkVRange && map.DistanceAboveTerrain(c).LengthSquared > vRangeSq)
-							continue;
-
-						result.Add(actor);
+						if (IsWithinProximity(map, position, c, rangeSq, vRangeSq))
+							result.Add(actor);
 					}
 				}
 			}

@@ -187,28 +187,15 @@ namespace OpenRA.Mods.Common.Traits
 				tokens[a] = external.GrantCondition(a, self);
 		}
 
+		bool IsWithinTrigger(Actor actor)
+			=> triggerRegistered && actor.OccupiesSpace != null && ActorMap.IsWithinProximity(
+				self.World.Map, cachedPosition, actor.CenterPosition, cachedRange.LengthSquared, cachedVRange.LengthSquared);
+
 		public void UnitProducedByOther(Actor self, Actor producer, Actor produced, string productionType, TypeDictionary init)
 		{
-			// If the produced Actor doesn't occupy space, it can't be in range.
-			if (produced.OccupiesSpace == null)
-				return;
-
-			// We don't grant conditions when disabled.
-			if (IsTraitDisabled)
-				return;
-
-			// Work around for actors produced within the region not triggering until the second tick.
-			if ((produced.CenterPosition - self.CenterPosition).HorizontalLengthSquared <= Info.Range.LengthSquared)
-			{
-				if (!Info.ValidRelationships.HasRelationship(self.Owner.RelationshipWith(produced.Owner)))
-					return;
-
-				var external = produced.TraitsImplementing<ExternalCondition>()
-					.FirstOrDefault(t => t.Info.Condition == Info.Condition && t.CanGrantCondition(self));
-
-				if (external != null)
-					tokens[produced] = external.GrantCondition(produced, self);
-			}
+			// A newly produced actor may not have reached the trigger scan yet.
+			if (!IsTraitDisabled && produced.IsInWorld && IsWithinTrigger(produced))
+				ActorEntered(produced);
 		}
 
 		void ActorExited(Actor a)
@@ -228,33 +215,15 @@ namespace OpenRA.Mods.Common.Traits
 
 		void INotifyProximityOwnerChanged.OnProximityOwnerChanged(Actor actor, Player oldOwner, Player newOwner)
 		{
-			// If the Actor doesn't occupy space, it can't be in range.
-			if (actor.OccupiesSpace == null)
-				return;
-
-			// We don't grant conditions when disabled.
-			if (IsTraitDisabled)
-				return;
-
-			// Work around for actors changing owner within the region.
-			if ((actor.CenterPosition - self.CenterPosition).HorizontalLengthSquared <= Info.Range.LengthSquared)
+			if (tokens.ContainsKey(actor) && !Info.ValidRelationships.HasRelationship(self.Owner.RelationshipWith(actor.Owner)))
 			{
-				var hasRelationship = Info.ValidRelationships.HasRelationship(self.Owner.RelationshipWith(actor.Owner));
-				var contains = tokens.TryGetValue(actor, out var token);
-				if (hasRelationship && !contains)
-				{
-					var external = actor.TraitsImplementing<ExternalCondition>().FirstOrDefault(t => t.Info.Condition == Info.Condition && t.CanGrantCondition(self));
-					if (external != null)
-						tokens[actor] = external.GrantCondition(actor, self);
-				}
-				else if (!hasRelationship && contains)
-				{
-					tokens.Remove(actor);
-					foreach (var external in actor.TraitsImplementing<ExternalCondition>())
-						if (external.TryRevokeCondition(actor, self, token))
-							break;
-				}
+				ActorExited(actor);
+				return;
 			}
+
+			// ChangeOwnerSync temporarily removes the target from the world before notifying us.
+			if (!IsTraitDisabled && IsWithinTrigger(actor))
+				ActorEntered(actor);
 		}
 	}
 }
