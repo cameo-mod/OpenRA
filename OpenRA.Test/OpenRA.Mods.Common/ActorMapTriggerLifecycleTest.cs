@@ -1,7 +1,6 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using NUnit.Framework;
@@ -24,7 +23,7 @@ namespace OpenRA.Test
 		{
 			var map = (ActorMap)RuntimeHelpers.GetUninitializedObject(typeof(ActorMap));
 			foreach (var name in new[] { "cellTriggers", "cellTriggerInfluence", "proximityTriggers",
-				"cellTriggerSnapshot", "proximityTriggerSnapshot", "addActorPosition", "removeActorPosition" })
+				"cellTriggerOrder", "proximityTriggerOrder", "addActorPosition", "removeActorPosition" })
 				Set(map, name, Activator.CreateInstance(Field(map, name).FieldType));
 
 			Set(map, "info", new ActorMapInfo());
@@ -334,7 +333,7 @@ namespace OpenRA.Test
 
 		[TestCase(false)]
 		[TestCase(true)]
-		public void SnapshotPreservesDictionaryOrderEvenWhenAnIdSlotWasReused(bool proximity)
+		public void RegistrationOrderSurvivesRemovalAndNewRegistration(bool proximity)
 		{
 			var map = EmptyMap();
 			var calls = new List<int>();
@@ -348,20 +347,23 @@ namespace OpenRA.Test
 				return id;
 			}
 
-			Add();
+			var first = Add();
 			var removed = Add();
-			Add();
+			var third = Add();
 			if (proximity)
 				map.RemoveProximityTrigger(removed);
 			else
 				map.RemoveCellTrigger(removed);
-			Add();
+			var fourth = Add();
 
-			var expected = ((IDictionary)Get(map, name)).Keys.Cast<int>().ToArray();
+			// The old engine retained B's dictionary slot, so living callbacks were A, C, D.
+			var expected = new[] { first, third, fourth };
 			foreach (var id in expected)
 				AddCurrentActor(Trigger(map, name, id), ActorStub(1));
 			Tick(map);
 			Assert.That(calls, Is.EqualTo(expected));
+			var order = (IList)Get(map, proximity ? "proximityTriggerOrder" : "cellTriggerOrder");
+			Assert.That(order.Count, Is.EqualTo(expected.Length));
 		}
 
 		[Test]

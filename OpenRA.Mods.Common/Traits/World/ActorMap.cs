@@ -243,8 +243,8 @@ namespace OpenRA.Mods.Common.Traits
 		readonly Dictionary<int, CellTrigger> cellTriggers = [];
 		readonly Dictionary<CPos, List<CellTrigger>> cellTriggerInfluence = [];
 		readonly Dictionary<int, ProximityTrigger> proximityTriggers = [];
-		readonly List<KeyValuePair<int, CellTrigger>> cellTriggerSnapshot = [];
-		readonly List<KeyValuePair<int, ProximityTrigger>> proximityTriggerSnapshot = [];
+		readonly List<CellTrigger> cellTriggerOrder = [];
+		readonly List<ProximityTrigger> proximityTriggerOrder = [];
 		int nextTriggerId;
 		int removedCellTriggers;
 		int removedProximityTriggers;
@@ -611,25 +611,23 @@ namespace OpenRA.Mods.Common.Traits
 
 			addActorPosition.Clear();
 
-			// Callbacks can add or remove triggers. Snapshot each phase in the dictionary's
-			// enumeration order at the start of the phase (the same order the pre-fix loop used;
-			// it is not strictly insertion order once entries have been removed and re-added)
-			// and skip IDs removed before their turn. A trigger added during its own phase is
-			// visited on the next tick.
-			cellTriggerSnapshot.Clear();
-			cellTriggerSnapshot.AddRange(cellTriggers);
-			foreach (var t in cellTriggerSnapshot)
-				if (cellTriggers.TryGetValue(t.Key, out var current) && ReferenceEquals(current, t.Value))
-					current.Tick(this);
+			// A dictionary can reuse a removed entry's slot. Keep registration order separately
+			// and capture each phase's length so additions to that phase wait until its next tick.
+			var cellCount = cellTriggerOrder.Count;
+			for (var i = 0; i < cellCount; i++)
+				if (!cellTriggerOrder[i].Removed)
+					cellTriggerOrder[i].Tick(this);
 
-			cellTriggerSnapshot.Clear();
-			proximityTriggerSnapshot.Clear();
-			proximityTriggerSnapshot.AddRange(proximityTriggers);
-			foreach (var t in proximityTriggerSnapshot)
-				if (proximityTriggers.TryGetValue(t.Key, out var current) && ReferenceEquals(current, t.Value))
-					current.Tick(this);
+			if (cellTriggerOrder.Count != cellTriggers.Count)
+				cellTriggerOrder.RemoveAll(t => t.Removed);
 
-			proximityTriggerSnapshot.Clear();
+			var proximityCount = proximityTriggerOrder.Count;
+			for (var i = 0; i < proximityCount; i++)
+				if (!proximityTriggerOrder[i].Removed)
+					proximityTriggerOrder[i].Tick(this);
+
+			if (proximityTriggerOrder.Count != proximityTriggers.Count)
+				proximityTriggerOrder.RemoveAll(t => t.Removed);
 		}
 
 		public int AddCellTrigger(CPos[] cells, Action<Actor> onEntry, Action<Actor> onExit)
@@ -637,6 +635,7 @@ namespace OpenRA.Mods.Common.Traits
 			var id = nextTriggerId++;
 			var t = new CellTrigger(cells, onEntry, onExit);
 			cellTriggers.Add(id, t);
+			cellTriggerOrder.Add(t);
 
 			var layer = influence[0];
 			foreach (var c in cells)
@@ -692,6 +691,7 @@ namespace OpenRA.Mods.Common.Traits
 			var id = nextTriggerId++;
 			var t = new ProximityTrigger(pos, range, vRange, onEntry, onExit);
 			proximityTriggers.Add(id, t);
+			proximityTriggerOrder.Add(t);
 
 			foreach (var bin in BinsInBox(t.TopLeft, t.BottomRight))
 				bin.ProximityTriggers.Add(t);
