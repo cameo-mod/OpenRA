@@ -11,7 +11,6 @@
 
 using System.Collections.Generic;
 using System.Linq;
-using OpenRA.Primitives;
 using OpenRA.Traits;
 
 namespace OpenRA.Mods.Common.Traits
@@ -56,6 +55,27 @@ namespace OpenRA.Mods.Common.Traits
 
 		[Desc("If > 0, only move the finding trigger when this actor has moved further than this since the last move.")]
 		public readonly WDist MoveRecalculationThreshold = new(256);
+
+		/// <summary>
+		/// AURA-03 rules between a driven source's reach and a consumer, as one pure check (null = fine, otherwise the problem).
+		/// (1) The consumer must reach every source: Range >= the source's reach, or its trigger never reports that source.
+		/// (2) After an owner change a source re-finds its consumers in a box of its reach + <see cref="PhysicalStateAuraInfo.RefindMargin"/>
+		/// around its cached position, and a consumer that registered with it can be up to Range + Padding away from the source's real
+		/// position plus the cached-position lag of each side: that must fit, or a consumer is left registered with a stale membership
+		/// and is never charged again until it leaves and re-enters.
+		/// </summary>
+		public static string CheckReach(WDist sourceReach, WDist sourceMoveThreshold, WDist consumerRange, WDist consumerPadding, WDist consumerMoveThreshold)
+		{
+			if (consumerRange < sourceReach)
+				return $"consumer Range {consumerRange.Length} is smaller than the source reach {sourceReach.Length}: that source would never be found.";
+
+			var farthest = (long)consumerRange.Length + consumerPadding.Length + consumerMoveThreshold.Length + sourceMoveThreshold.Length;
+			if (farthest > (long)sourceReach.Length + PhysicalStateAuraInfo.RefindMargin)
+				return $"consumer Range + Padding + both move thresholds ({farthest}) exceed the source reach {sourceReach.Length} + RefindMargin {PhysicalStateAuraInfo.RefindMargin}: " +
+					"after a capture the source would not re-find every consumer that can hold it.";
+
+			return null;
+		}
 
 		public override object Create(ActorInitializer init) { return new PhysicalStateAuraConsumer(init.Self, this); }
 	}

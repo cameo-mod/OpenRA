@@ -61,6 +61,10 @@ namespace OpenRA.Mods.Common.Traits
 			"False (the default) is the original trigger-per-source behaviour.")]
 		public readonly bool ConsumerDriven = false;
 
+		// AURA-03: how far beyond its own reach a consumer-driven source looks for consumers when its owner changed
+		// (see PhysicalStateAura.RefindConsumers and PhysicalStateAuraConsumerInfo.CheckReach).
+		public const int RefindMargin = 2048;
+
 		public bool UseFalloff { get; private set; }
 		public WDist FalloffMaxRange { get; private set; }
 		long[] falloffRangesSq;
@@ -69,15 +73,31 @@ namespace OpenRA.Mods.Common.Traits
 		{
 			base.RulesetLoaded(rules, ai);
 
-			if (FalloffRanges == null || FalloffRanges.Length == 0)
-				return;
+			if (FalloffRanges != null && FalloffRanges.Length > 0)
+			{
+				if (FalloffAmounts == null || FalloffAmounts.Length != FalloffRanges.Length)
+					throw new YamlException($"{nameof(PhysicalStateAura)}: FalloffRanges and FalloffAmounts must have the same number of entries.");
 
-			if (FalloffAmounts == null || FalloffAmounts.Length != FalloffRanges.Length)
-				throw new YamlException($"{nameof(PhysicalStateAura)}: FalloffRanges and FalloffAmounts must have the same number of entries.");
+				UseFalloff = true;
+				falloffRangesSq = FalloffRanges.Select(r => (long)r.Length * r.Length).ToArray();
+				FalloffMaxRange = FalloffRanges.Aggregate(WDist.Zero, (max, r) => r > max ? r : max);
+			}
 
-			UseFalloff = true;
-			falloffRangesSq = FalloffRanges.Select(r => (long)r.Length * r.Length).ToArray();
-			FalloffMaxRange = FalloffRanges.Aggregate(WDist.Zero, (max, r) => r > max ? r : max);
+			// AURA-03: a driven source on an actor that also carries a consumer of its state must be reachable by it and re-findable
+			// after an owner change. Only the same actor is checked here; the loaded config puts both on ^EnemyInProximity.
+			if (ConsumerDriven && ai != null)
+			{
+				var reach = UseFalloff ? FalloffMaxRange : Range;
+				foreach (var consumer in ai.TraitInfos<PhysicalStateAuraConsumerInfo>())
+				{
+					if (consumer.PhysicalStateName != PhysicalStateName)
+						continue;
+
+					var problem = PhysicalStateAuraConsumerInfo.CheckReach(reach, MoveRecalculationThreshold, consumer.Range, consumer.Padding, consumer.MoveRecalculationThreshold);
+					if (problem != null)
+						throw new YamlException($"{nameof(PhysicalStateAura)} on {ai.Name}: {problem}");
+				}
+			}
 		}
 
 		// Sum of every band whose range covers the given horizontal distance, reproducing the old
@@ -106,9 +126,9 @@ namespace OpenRA.Mods.Common.Traits
 		readonly Dictionary<Actor, PhysicalState> consumers = new();
 		readonly List<KeyValuePair<Actor, PhysicalState>> consumerScratch = new();
 
-		// AURA-03: how far beyond its own range a driven source looks for consumers when its owner changed. At least the
-		// consumer's own Padding (512 by default), which is what its finding trigger reaches beyond the source's range.
-		static readonly WDist RefindMargin = new(2048);
+		// AURA-03: how far beyond its own range a driven source looks for consumers when its owner changed. The loaded rules
+		// guarantee (PhysicalStateAuraConsumerInfo.CheckReach) that every consumer that can hold this source is inside it.
+		static readonly WDist RefindMargin = new(PhysicalStateAuraInfo.RefindMargin);
 
 		int proximityTrigger;
 		bool triggerRegistered;

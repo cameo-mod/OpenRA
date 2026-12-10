@@ -1145,5 +1145,22 @@ namespace OpenRA.Test
 			((INotifyOwnerChanged)legacy).OnOwnerChanged(legacyActor, mine, enemy);
 			Assert.That((bool)Get(legacy, "ownerChanged"), Is.False);
 		}
+
+		[Test]
+		public void TheReachRulesAcceptTheLoadedConfigAndRejectWhatCouldLoseConsumers()
+		{
+			var move = new WDist(256);
+			var padding = new WDist(512);
+			var ten = new WDist(10000);
+
+			Assert.That(PhysicalStateAuraConsumerInfo.CheckReach(ten, move, ten, padding, move), Is.Null, "the loaded EnemyProximity config: 10000 + 512 + 512 <= 10000 + 2048");
+			Assert.That(PhysicalStateAuraConsumerInfo.CheckReach(new WDist(3000), move, new WDist(3000), padding, move), Is.Null, "a smaller aura with an equally small consumer");
+
+			Assert.That(PhysicalStateAuraConsumerInfo.CheckReach(new WDist(10001), move, ten, padding, move), Does.Contain("smaller"), "the consumer does not reach the source");
+			Assert.That(PhysicalStateAuraConsumerInfo.CheckReach(ten, move, ten, new WDist(3000), move), Does.Contain("re-find"), "padding too large for the re-find box");
+			Assert.That(PhysicalStateAuraConsumerInfo.CheckReach(new WDist(8000), move, ten, padding, move), Does.Contain("re-find"),
+				"a source with a much smaller reach than its consumer's Range loses consumers after a capture");
+			Assert.That(PhysicalStateAuraConsumerInfo.CheckReach(ten, new WDist(1024), ten, padding, new WDist(1024)), Does.Contain("re-find"), "large move thresholds eat the margin");
+		}
 	}
 }
