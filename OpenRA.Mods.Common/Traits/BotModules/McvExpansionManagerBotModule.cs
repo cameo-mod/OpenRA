@@ -463,6 +463,12 @@ namespace OpenRA.Mods.Common.Traits
 				 */
 				case BotMcvExpansionMode.CheckResource:
 
+					// No regions (no resource layer, or a degenerate map): there is nothing to rank and nothing to average over.
+					// Answer "no site" before anything is divided or scanned, exactly like a ranking that rejected every region.
+					var cr_regionCount = resourceMapModule.GetIndicesLength();
+					if (cr_regionCount == 0)
+						return (null, int.MinValue, null);
+
 					var cr_refinarylocs = world.ActorsHavingTrait<Refinery>()
 						.Where(a => a.Owner == player && resourceMapModule.Info.RefineryTypes.Contains(a.Info.Name))
 						.Select(a => (a.Location, a.Owner != player))
@@ -482,7 +488,7 @@ namespace OpenRA.Mods.Common.Traits
 						thresholdRes += (indiceSideLengthSquare >> 1) - Math.Abs(resourceCellCounts - (indiceSideLengthSquare >> 1));
 					}
 
-					thresholdRes = (thresholdRes / resourceMapModule.GetIndicesLength()) >> 1;
+					thresholdRes = (thresholdRes / cr_regionCount) >> 1;
 
 					CPos? cr_suitablespot = null;
 					CPos? cr_checkspot = null;

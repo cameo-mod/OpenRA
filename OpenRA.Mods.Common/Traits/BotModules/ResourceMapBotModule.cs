@@ -68,6 +68,42 @@ namespace OpenRA.Mods.Common.Traits
 		}
 	}
 
+	/// <summary>The roster counted by ONE refresh of one region. A new value is built for every refresh.</summary>
+	public struct ResourceIndiceCensus
+	{
+		public int PlayerRefineryCount;
+		public int PlayerHarvesterCount;
+		public int EnemyUnitCount;
+		public int EnemyBaseCount;
+		public int FriendlyBaseCount;
+		public int FriendlyUnitCount;
+
+		/// <summary>Counts one actor. Only enemies and allies (the own player is an ally) are counted; the own refinery and harvester counts are the caller's own-owner tests.</summary>
+		public void Count(PlayerRelationship relationship, bool isBaseBuilding, bool isOwnRefinery, bool isOwnHarvester)
+		{
+			if (relationship == PlayerRelationship.Enemy)
+			{
+				if (isBaseBuilding)
+					EnemyBaseCount++;
+				else
+					EnemyUnitCount++;
+			}
+			else if (relationship == PlayerRelationship.Ally)
+			{
+				if (isBaseBuilding)
+					FriendlyBaseCount++;
+				else
+					FriendlyUnitCount++;
+
+				if (isOwnRefinery)
+					PlayerRefineryCount++;
+
+				if (isOwnHarvester)
+					PlayerHarvesterCount++;
+			}
+		}
+	}
+
 	public class ResourceMapBotModule : IBotTick
 	{
 		readonly World world;
@@ -139,8 +175,14 @@ namespace OpenRA.Mods.Common.Traits
 			if (--updateResourceMapInterval <= 0)
 			{
 				updateResourceMapInterval = Info.UpdateResourceMapInverval;
-				UpdateResourceMap(updateResourceMapIndex);
-				updateResourceMapIndex = (updateResourceMapIndex + 1) % resourceMapIndices.Length;
+
+				// RM5: with no resource layer the array stays null, and a degenerate map gives an empty one.
+				// Neither is refreshed and the cursor does not move (no null dereference, no modulo by zero).
+				if (resourceMapIndices != null && resourceMapIndices.Length > 0)
+				{
+					UpdateResourceMap(updateResourceMapIndex);
+					updateResourceMapIndex = (updateResourceMapIndex + 1) % resourceMapIndices.Length;
+				}
 			}
 		}
 
@@ -181,48 +223,42 @@ namespace OpenRA.Mods.Common.Traits
 				}
 			}
 
-			var refineryCount = 0;
-			var harvesterCount = 0;
-			var normalEnemyCount = 0;
-			var highThreatEnemyCount = 0;
+			// RM1: the roster of this refresh is counted from zero into a fresh census and published together with
+			// the rest of the refresh below. Nothing is accumulated on the indice itself, so a region the roster has
+			// left reads lower and a roster counted again reads the same.
+			var census = new ResourceIndiceCensus();
 
 			var resourceCreatorLocs = world.FindActorsInCircle(world.Map.CenterOfCell(indice.IndiceCenter), WDist.FromCells(indiceResourceScanRadius))
 				.Where(a =>
 				{
-					if (a.Owner.RelationshipWith(player) == PlayerRelationship.Enemy)
+					var relationship = a.Owner.RelationshipWith(player);
+					if (relationship == PlayerRelationship.Enemy || relationship == PlayerRelationship.Ally)
 					{
-						if (Info.EnemyBaseBuildingTypes.Contains(a.Info.Name))
-							highThreatEnemyCount++;
-						else
-							normalEnemyCount++;
-					}
-					else if (a.Owner.RelationshipWith(player) == PlayerRelationship.Ally)
-					{
-						if (Info.EnemyBaseBuildingTypes.Contains(a.Info.Name))
-							indice.FriendlyBaseCount++;
-						else
-							indice.FriendlyUnitCount++;
-
-						if (a.Owner == player)
-						{
-							if (Info.RefineryTypes.Contains(a.Info.Name))
-								refineryCount++;
-
-							if (Info.HarvesterTypes.Contains(a.Info.Name))
-								harvesterCount++;
-						}
+						var isOwn = a.Owner == player;
+						census.Count(relationship, Info.EnemyBaseBuildingTypes.Contains(a.Info.Name),
+							isOwn && Info.RefineryTypes.Contains(a.Info.Name),
+							isOwn && Info.HarvesterTypes.Contains(a.Info.Name));
 					}
 
 					return Info.ResourceCreatorTypes.Contains(a.Info.Name);
 				}).Select(a => a.Location).ToArray();
 
-			indice.ResourceCellsCount = resTilesCount;
-			indice.ResourceCellsCenter = bestCell;
+			Publish(indice, resTilesCount, bestCell, resourceCreatorLocs, census);
+		}
+
+		/// <summary>Writes every field of one refresh into the indice in one block (RM1): the six census counts are assigned, never added to.</summary>
+		public static void Publish(ResourceIndice indice, int resourceCellsCount, CPos resourceCellsCenter,
+			CPos[] resourceCreatorLocs, in ResourceIndiceCensus census)
+		{
+			indice.ResourceCellsCount = resourceCellsCount;
+			indice.ResourceCellsCenter = resourceCellsCenter;
 			indice.ResourceCreatorLocs = resourceCreatorLocs;
-			indice.PlayerRefineryCount = refineryCount;
-			indice.PlayerHarvetserCount = harvesterCount;
-			indice.EnemyUnitCount = normalEnemyCount;
-			indice.EnemyBaseCount = highThreatEnemyCount;
+			indice.PlayerRefineryCount = census.PlayerRefineryCount;
+			indice.PlayerHarvetserCount = census.PlayerHarvesterCount;
+			indice.EnemyUnitCount = census.EnemyUnitCount;
+			indice.EnemyBaseCount = census.EnemyBaseCount;
+			indice.FriendlyBaseCount = census.FriendlyBaseCount;
+			indice.FriendlyUnitCount = census.FriendlyUnitCount;
 		}
 
 		public int GetIndicesLength()
@@ -250,47 +286,98 @@ namespace OpenRA.Mods.Common.Traits
 			return indiceResourceScanRadius;
 		}
 
-		public (int IndiceCount, int EnemyUnitCount, int EnemyBaseCount) GetNearbyIndicesThreat(int index)
+		/// <summary>True once the region grid exists. False while there is no resource layer and for a map with no regions.</summary>
+		public bool IsReady => resourceMapIndices != null && resourceMapIndices.Length > 0;
+
+		/// <summary>
+		/// Writes the flat indices of the in-grid Chebyshev neighbours of region <paramref name="index"/> (row-major grid of
+		/// <paramref name="columns"/> x <paramref name="rows"/>) into <paramref name="neighbours"/>, which needs room for 8,
+		/// and returns how many there are. Both coordinates are validated BEFORE the flat index is formed, so a region on an
+		/// edge never reads the previous or next row (RM4). An invalid grid or index has no neighbours.
+		/// </summary>
+		public static int GetNeighbourIndices(int index, int columns, int rows, Span<int> neighbours)
 		{
-			var baseIndice = resourceMapIndices[index];
+			if (columns <= 0 || rows <= 0 || index < 0 || index >= columns * rows)
+				return 0;
 
-			var indiceCount = 0;
-			var nearbyEnemyBase = 0;
-			var nearbyEnemyUnit = 0;
-
-			var x = baseIndice.IndiceIndex.X;
-			var y = baseIndice.IndiceIndex.Y;
-
-			var offsets = new int[] { -1, 0, 1 };
-
-			for (var i = 0; i < offsets.Length; i++)
+			var x = index % columns;
+			var y = index / columns;
+			var count = 0;
+			for (var dy = -1; dy <= 1; dy++)
 			{
-				for (var j = 0; j < offsets.Length; j++)
+				var ny = y + dy;
+				if (ny < 0 || ny >= rows)
+					continue;
+
+				for (var dx = -1; dx <= 1; dx++)
 				{
-					var offsetIndex = x + offsets[i] + (y + offsets[j]) * resourceMapIndicesColumnCount;
-					if (offsetIndex != index && offsetIndex >= 0 && offsetIndex < resourceMapIndices.Length)
-					{
-						var indice = resourceMapIndices[offsetIndex];
-						nearbyEnemyBase += indice.EnemyBaseCount - indice.FriendlyBaseCount;
-						nearbyEnemyUnit += indice.EnemyUnitCount - indice.FriendlyUnitCount;
-						indiceCount++;
-					}
+					var nx = x + dx;
+					if ((dx == 0 && dy == 0) || nx < 0 || nx >= columns)
+						continue;
+
+					neighbours[count++] = nx + ny * columns;
 				}
 			}
 
-			return (indiceCount, Math.Max(nearbyEnemyUnit, 0), Math.Max(nearbyEnemyBase, 0));
+			return count;
 		}
 
+		/// <summary>
+		/// The explicit read: false means NOT READY (no region grid, an inconsistent grid, or an index outside it) and the
+		/// out value is then default, which must never be read as "no threat". True gives the neighbour count and the
+		/// summed signed enemy-minus-friendly counts, each clamped at zero (the arithmetic of the original, RM8 is not changed here).
+		/// </summary>
+		public bool TryGetNearbyIndicesThreat(int index, out (int IndiceCount, int EnemyUnitCount, int EnemyBaseCount) threat)
+		{
+			threat = default;
+			if (!IsReady || index < 0 || index >= resourceMapIndices.Length
+				|| resourceMapIndicesColumnCount * resourceMapIndicesRowCount != resourceMapIndices.Length)
+				return false;
+
+			Span<int> neighbours = stackalloc int[8];
+			var indiceCount = GetNeighbourIndices(index, resourceMapIndicesColumnCount, resourceMapIndicesRowCount, neighbours);
+
+			var nearbyEnemyBase = 0;
+			var nearbyEnemyUnit = 0;
+			for (var n = 0; n < indiceCount; n++)
+			{
+				var indice = resourceMapIndices[neighbours[n]];
+				nearbyEnemyBase += indice.EnemyBaseCount - indice.FriendlyBaseCount;
+				nearbyEnemyUnit += indice.EnemyUnitCount - indice.FriendlyUnitCount;
+			}
+
+			threat = (indiceCount, Math.Max(nearbyEnemyUnit, 0), Math.Max(nearbyEnemyBase, 0));
+			return true;
+		}
+
+		/// <summary>
+		/// The original signature. A ready map and a valid index give the same value as before (without the row wrap).
+		/// A map that is not ready, or an index outside it, throws instead of answering all zero, which would read as "safe".
+		/// Callers that can meet a map without regions use <see cref="TryGetNearbyIndicesThreat"/>.
+		/// </summary>
+		public (int IndiceCount, int EnemyUnitCount, int EnemyBaseCount) GetNearbyIndicesThreat(int index)
+		{
+			if (!TryGetNearbyIndicesThreat(index, out var threat))
+				throw new InvalidOperationException($"{nameof(ResourceMapBotModule)}: region {index} cannot be read (regions: {GetIndicesLength()}, ready: {IsReady}); use {nameof(TryGetNearbyIndicesThreat)} where the map may not be ready.");
+
+			return threat;
+		}
+
+		/// <summary>The region at <paramref name="i"/>, or null when there is no such region (no grid, negative or past the end).</summary>
 		public ResourceIndice GetIndice(int i)
 		{
-			if (resourceMapIndices == null || i >= resourceMapIndices.Length)
+			if (resourceMapIndices == null || i < 0 || i >= resourceMapIndices.Length)
 				return null;
 
 			return resourceMapIndices[i];
 		}
 
+		/// <summary>The region whose centre is nearest to <paramref name="cpos"/>, or null when the map is not ready (no regions).</summary>
 		public ResourceIndice FindClosestIndiceFromCPos(CPos cpos)
 		{
+			if (!IsReady)
+				return null;
+
 			var maxDist = int.MaxValue;
 			var best = 0;
 
