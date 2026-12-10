@@ -474,7 +474,7 @@ namespace OpenRA.Mods.Common.Traits
 
 					var cr_refinarylocs = world.ActorsHavingTrait<Refinery>()
 						.Where(a => a.Owner == player && resourceMapModule.Info.RefineryTypes.Contains(a.Info.Name))
-						.Select(a => (a.Location, a.Owner != player))
+						.Select(a => a.Location)
 						.ToArray();
 
 					var cr_conyardlocs = world.ActorsHavingTrait<Building>()
@@ -534,16 +534,12 @@ namespace OpenRA.Mods.Common.Traits
 
 						attraction -= CalculateThreats(indiceSideLengthSquare, i);
 
-						foreach (var (location, isAlly) in cr_refinarylocs)
+						// Own refineries only (the filter above), so the penalty is always the full one.
+						foreach (var location in cr_refinarylocs)
 						{
 							var sdistance = (resCenter - location).LengthSquared;
 							if (sdistance <= Info.CRmodeFriendlyRefineryDislikeRange * Info.CRmodeFriendlyRefineryDislikeRange)
-							{
-								if (isAlly)
-									attraction -= indiceSideLengthSquare;
-								else
-									attraction -= indiceSideLengthSquare << 1;
-							}
+								attraction -= indiceSideLengthSquare << 1;
 						}
 
 						foreach (var (location, isAlly) in cr_conyardlocs)

@@ -464,6 +464,21 @@ namespace OpenRA.Test
 		}
 
 		[Test]
+		public void TheDeadAlliedRefineryFlagIsGoneAndTheOwnRefineryPenaltyIsTheFullOne()
+		{
+			// S18-R4: the refinery list is filtered to the bot's own refineries, so the old "is not mine" flag was always false and its
+			// half-penalty branch never ran. The cleanup keeps the penalty exactly as it was for every refinery that survives the filter.
+			var source = Source(ManagerSource);
+			var expansion = Block(source, "GetExpansionCenter(Actor mcv, Mobile mobile, bool allowfallback)");
+			Assert.That(Regex.IsMatch(expansion, @"var cr_refinarylocs = world\.ActorsHavingTrait<Refinery>\(\)\s*\.Where\(a => a\.Owner == player && .*\)\s*\.Select\(a => a\.Location\)\s*\.ToArray\(\);"), Is.True);
+			Assert.That(Regex.IsMatch(expansion, @"foreach \(var location in cr_refinarylocs\)\s*\{[^{}]*attraction -= indiceSideLengthSquare << 1;[^{}]*\}"), Is.True);
+			Assert.That(Regex.IsMatch(expansion, @"in cr_refinarylocs[^}]*isAlly"), Is.False);
+
+			// The conyard list keeps its real ally flag: allied yards are in that list.
+			Assert.That(expansion, Does.Contain("foreach (var (location, isAlly) in cr_conyardlocs)"));
+		}
+
+		[Test]
 		public void TheSettlementPassFeedsTheRouterTheRealFactsAndReportsEachOutcomeOnce()
 		{
 			var settle = Block(Source(ManagerSource), "void SettleIssuedPlans()");
