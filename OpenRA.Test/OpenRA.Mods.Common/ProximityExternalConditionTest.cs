@@ -39,7 +39,7 @@ namespace OpenRA.Test
 		static void SetField(object target, string name, object value) =>
 			target.GetType().GetField(name, Flags).SetValue(target, value);
 
-		static (ProximityExternalCondition Trait, Actor Source, Actor Target) CallbackFixture(WPos position)
+		static (Actor Source, Actor Target) CallbackActors(WPos position)
 		{
 			var map = (Map)RuntimeHelpers.GetUninitializedObject(typeof(Map));
 			SetField(map, "Grid", new MapGrid(new MiniYaml(null)));
@@ -51,12 +51,23 @@ namespace OpenRA.Test
 			var target = ActorStub(2, false);
 			SetField(target, "<OccupiesSpace>k__BackingField", new Occupancy(position));
 			typeof(Actor).GetProperty("IsInWorld", Flags).SetValue(target, true);
+			return (source, target);
+		}
+
+		static void RegisterFixtureTrigger(object trait, WDist range, WDist verticalRange)
+		{
+			SetField(trait, "triggerRegistered", true);
+			SetField(trait, "cachedRange", range);
+			SetField(trait, "cachedVRange", verticalRange);
+		}
+
+		static (ProximityExternalCondition Trait, Actor Source, Actor Target) CallbackFixture(WPos position)
+		{
+			var (source, target) = CallbackActors(position);
 			var info = new ProximityExternalConditionInfo();
 			SetField(info, nameof(info.MaximumVerticalOffset), new WDist(128));
 			var trait = new ProximityExternalCondition(source, info);
-			SetField(trait, "triggerRegistered", true);
-			SetField(trait, "cachedRange", info.Range);
-			SetField(trait, "cachedVRange", info.MaximumVerticalOffset);
+			RegisterFixtureTrigger(trait, info.Range, info.MaximumVerticalOffset);
 			return (trait, source, target);
 		}
 
@@ -69,6 +80,20 @@ namespace OpenRA.Test
 			var (trait, source, target) = CallbackFixture(new WPos(x, 0, z));
 			trait.UnitProducedByOther(source, source, target, null, null);
 			Assert.That(Tokens(trait), Is.Empty);
+		}
+
+		[TestCase(3072, 0)]
+		[TestCase(1, 129)]
+		public void PhysicalStateAuraRejectsProductionOutsideTheTrigger(int x, int z)
+		{
+			var (source, target) = CallbackActors(new WPos(x, 0, z));
+			var info = new PhysicalStateAuraInfo();
+			SetField(info, nameof(info.MaximumVerticalOffset), new WDist(128));
+			var aura = new PhysicalStateAura(source, info);
+			RegisterFixtureTrigger(aura, info.Range, info.MaximumVerticalOffset);
+			((INotifyOtherProduction)aura).UnitProducedByOther(source, source, target, null, null);
+			var affected = (HashSet<Actor>)typeof(PhysicalStateAura).GetField("affectedActors", Flags).GetValue(aura);
+			Assert.That(affected, Is.Empty);
 		}
 
 		[Test]

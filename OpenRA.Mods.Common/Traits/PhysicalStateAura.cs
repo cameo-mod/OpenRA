@@ -276,23 +276,12 @@ namespace OpenRA.Mods.Common.Traits
 
 		void INotifyOtherProduction.UnitProducedByOther(Actor self, Actor producer, Actor produced, string productionType, TypeDictionary init)
 		{
-			if (produced.OccupiesSpace == null)
+			if (IsTraitDisabled || !triggerRegistered || !produced.IsInWorld || produced.OccupiesSpace == null)
 				return;
 
-			if (IsTraitDisabled)
-				return;
-
-			if ((produced.CenterPosition - self.CenterPosition).HorizontalLengthSquared <= EffectiveRange.LengthSquared)
-			{
-				if (!Info.ValidRelationships.HasRelationship(self.Owner.RelationshipWith(produced.Owner)))
-					return;
-
-				var physicalState = produced.TraitsImplementing<PhysicalState>()
-					.FirstOrDefault(ps => ps.Name == Info.PhysicalStateName);
-
-				if (physicalState != null)
-					affectedActors.Add(produced);
-			}
+			if (ActorMap.IsWithinProximity(self.World.Map, cachedPosition, produced.CenterPosition,
+				cachedRange.LengthSquared, cachedVRange.LengthSquared))
+				ActorEntered(produced);
 		}
 	}
 }
