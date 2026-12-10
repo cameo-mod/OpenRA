@@ -160,6 +160,20 @@ namespace OpenRA.Mods.Common.Traits
 				joined[a] = [.. added];
 		}
 
+		// AURA-03: a source whose owner changed asks the consumers in reach to read their relationship to it again. Only a source this
+		// actor's finding trigger would hold is rejoined (the same strict test the trigger makes), and the old registration is undone first.
+		internal void Rejoin(Actor sourceActor)
+		{
+			if (!registered || sourceActor.Disposed || self.Disposed)
+				return;
+
+			if (!ActorMap.IsWithinProximity(self.World.Map, cachedPosition, sourceActor.CenterPosition, SearchRange.LengthSquared, 0))
+				return;
+
+			ActorExited(sourceActor);
+			ActorEntered(sourceActor);
+		}
+
 		void ActorExited(Actor a)
 		{
 			if (!joined.Remove(a, out var sources))

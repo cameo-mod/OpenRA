@@ -96,7 +96,7 @@ namespace OpenRA.Mods.Common.Traits
 	}
 
 	public class PhysicalStateAura : ConditionalTrait<PhysicalStateAuraInfo>,
-		ITick, INotifyAddedToWorld, INotifyRemovedFromWorld, INotifyOtherProduction, INotifyMoving, IConsumerDrivenAuraSource
+		ITick, INotifyAddedToWorld, INotifyRemovedFromWorld, INotifyOtherProduction, INotifyMoving, INotifyOwnerChanged, IConsumerDrivenAuraSource
 	{
 		readonly Actor self;
 		readonly HashSet<Actor> affectedActors = new();
@@ -106,8 +106,13 @@ namespace OpenRA.Mods.Common.Traits
 		readonly Dictionary<Actor, PhysicalState> consumers = new();
 		readonly List<KeyValuePair<Actor, PhysicalState>> consumerScratch = new();
 
+		// AURA-03: how far beyond its own range a driven source looks for consumers when its owner changed. At least the
+		// consumer's own Padding (512 by default), which is what its finding trigger reaches beyond the source's range.
+		static readonly WDist RefindMargin = new(2048);
+
 		int proximityTrigger;
 		bool triggerRegistered;
+		bool ownerChanged;
 		int tickCount;
 		WPos cachedPosition;
 		WDist cachedRange;
@@ -130,6 +135,12 @@ namespace OpenRA.Mods.Common.Traits
 			cachedPosition = self.CenterPosition;
 			if (cachedRange.Length > 0)
 				RegisterTrigger();
+
+			if (ownerChanged)
+			{
+				ownerChanged = false;
+				RefindConsumers();
+			}
 		}
 
 		void INotifyRemovedFromWorld.RemovedFromWorld(Actor self)
@@ -319,6 +330,27 @@ namespace OpenRA.Mods.Common.Traits
 			}
 
 			consumerScratch.Clear();
+		}
+
+		// AURA-03. Actor.ChangeOwnerSync removes the actor from the world, changes the owner and adds it again. The old trigger path
+		// re-read every relationship afterwards (retiring the trigger on removal and creating a new one on the re-add reports every
+		// actor in reach as a new entry). A consumer's finding trigger sees nothing when the source leaves and returns inside one
+		// tick, so a driven source re-finds its consumers itself, once, when it is added back after an owner change. Ownership
+		// changes are rare, so a box query here costs nothing per tick.
+		void INotifyOwnerChanged.OnOwnerChanged(Actor self, Player oldOwner, Player newOwner)
+		{
+			if (Info.ConsumerDriven)
+				ownerChanged = true;
+		}
+
+		void RefindConsumers()
+		{
+			consumers.Clear();
+
+			var reach = EffectiveRange + RefindMargin;
+			var delta = new WVec(reach, reach, WDist.Zero);
+			foreach (var a in self.World.ActorMap.ActorsInBox(cachedPosition - delta, cachedPosition + delta))
+				a.TraitOrDefault<PhysicalStateAuraConsumer>()?.Rejoin(self);
 		}
 
 		string IConsumerDrivenAuraSource.AuraPhysicalStateName => Info.PhysicalStateName;

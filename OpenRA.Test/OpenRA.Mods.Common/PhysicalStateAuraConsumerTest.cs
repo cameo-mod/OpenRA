@@ -132,13 +132,20 @@ namespace OpenRA.Test
 			return new PhysicalState(owner, info);
 		}
 
-		static PhysicalStateAura Source(Actor actor, int[] amounts, bool consumerDriven = true)
+		// The shared predicate reads the map only for a vertical limit, which these auras do not have, so a stub source without a
+		// world gets one world that has no map.
+		static World mapLessWorld;
+
+		static PhysicalStateAura Source(Actor actor, int[] amounts, bool consumerDriven = true, int interval = 1)
 		{
+			if (actor.World == null)
+				Set(actor, "World", mapLessWorld ??= StubWorld(null));
+
 			var info = new PhysicalStateAuraInfo();
 			Set(info, "PhysicalStateName", StateName);
 			Set(info, "FalloffRanges", Ranges);
 			Set(info, "FalloffAmounts", amounts);
-			Set(info, "Interval", 1);
+			Set(info, "Interval", interval);
 			Set(info, "ConsumerDriven", consumerDriven);
 			info.RulesetLoaded(null, null);
 
@@ -792,6 +799,351 @@ namespace OpenRA.Test
 			Assert.That(oldPath.Consumers[0].State.Value, Is.GreaterThan(0), "the field really charged the first consumer");
 			Assert.That(oldPath.Consumers[1].State.Value, Is.GreaterThan(0), "and the second");
 			Assert.That(oldPath.Consumers[2].State.Value, Is.Zero, "the far consumer is in range of nobody");
+		}
+
+		// ---- S24 section 3 additions (S24_RULING_01 item 3) -----------------------------------------------------------------------
+
+		sealed class StateRecorder : INotifyPhysicalStateChanged
+		{
+			public readonly List<(int Old, int New)> Calls = [];
+
+			void INotifyPhysicalStateChanged.PhysicalStateChanged(Actor self, PhysicalState physicalState, int oldValue, int newValue) =>
+				Calls.Add((oldValue, newValue));
+		}
+
+		static StateRecorder Record(PhysicalState state)
+		{
+			var recorder = new StateRecorder();
+			Set(state, "notifyPhysicalStateChanged", new INotifyPhysicalStateChanged[] { recorder });
+			return recorder;
+		}
+
+		// The stub map's single bin, so that ActorMap.ActorsInBox finds the actors put there.
+		static void AddToBin(ActorMap map, Actor actor)
+		{
+			var bin = ((Array)Get(map, "bins")).GetValue(0);
+			((List<Actor>)bin.GetType().GetField("Actors").GetValue(bin)).Add(actor);
+		}
+
+		[Test]
+		public void EachSourceIsItsOwnApplyChangeInItsOwnPhaseNeverPreSummed()
+		{
+			// 40 from the vehicle at 3000, 3 from the infantry at 7000.
+			foreach (var vehicleFirst in new[] { true, false })
+			{
+				var consumer = StubActor(1, WPos.Zero);
+				var state = State(consumer);
+				var recorder = Record(state);
+				var vehicleActor = StubActor(10, new WPos(3000, 0, 0));
+				var infantryActor = StubActor(11, new WPos(7000, 0, 0));
+				var vehicle = Source(vehicleActor, VehicleAmounts);
+				var infantry = Source(infantryActor, InfantryAmounts);
+				Register(vehicle, consumer, state);
+				Register(infantry, consumer, state);
+
+				if (vehicleFirst)
+				{
+					Tick(vehicle, vehicleActor);
+					Tick(infantry, infantryActor);
+					Assert.That(recorder.Calls, Is.EqualTo(new[] { (0, 40), (40, 43) }), "two callbacks, in the phase order of the sources");
+					Assert.That(state.SourceActor, Is.SameAs(vehicleActor), "the first mover keeps the attribution");
+				}
+				else
+				{
+					Tick(infantry, infantryActor);
+					Tick(vehicle, vehicleActor);
+					Assert.That(recorder.Calls, Is.EqualTo(new[] { (0, 3), (3, 43) }));
+					Assert.That(state.SourceActor, Is.SameAs(infantryActor));
+				}
+
+				Assert.That(state.Value, Is.EqualTo(43));
+			}
+		}
+
+		[Test]
+		public void SeparateAndSummedContributionsAgreeOnlyForThePositiveUnscaledTablesOfTheLoadedConfigs()
+		{
+			// The loaded EnemyProximity state is not relative to health, applies no damage modifiers and every amount of every table is
+			// positive, so one clamp at the maximum is the only nonlinearity and sequential and summed application end on the same value.
+			// The code still applies each contribution separately: the callback count, the attribution and any health-scaled or negative
+			// table would differ (two +1 scaled by 1/2 separately give 0 + 0, summed they give 1).
+			foreach (var start in new[] { 0, 9970, 9980, 9995, 10000 })
+			{
+				foreach (var set in new[] { new[] { 40, 3, 20 }, new[] { 60, 60, 60 }, new[] { 5, 5, 5 } })
+				{
+					var separate = State(StubActor(1, WPos.Zero));
+					separate.Value = start;
+					var total = 0;
+					foreach (var amount in set)
+					{
+						separate.ApplyChange(amount);
+						total += amount;
+					}
+
+					var summed = State(StubActor(2, WPos.Zero));
+					summed.Value = start;
+					summed.ApplyChange(total);
+					Assert.That(separate.Value, Is.EqualTo(summed.Value), $"start {start}, total {total}");
+				}
+			}
+		}
+
+		[Test]
+		public void AFastToggleBetweenTwoSourceTicksCostsNothingAndTheNextEnabledTickIsOneContribution()
+		{
+			var consumer = StubActor(1, WPos.Zero);
+			var state = State(consumer);
+			var recorder = Record(state);
+			var actor = StubActor(10, new WPos(3000, 0, 0));
+			var source = Source(actor, VehicleAmounts);
+			Register(source, consumer, state);
+
+			Tick(source, actor);
+			Assert.That(state.Value, Is.EqualTo(40), "the registered target is charged once");
+
+			// The governing expression goes false and true again before the source ticks; target and geometry are stationary.
+			SetDisabled(source, actor, true);
+			SetDisabled(source, actor, false);
+			Tick(source, actor);
+			Assert.That(state.Value, Is.EqualTo(80), "exactly one more contribution on the first enabled tick");
+			Assert.That(recorder.Calls, Is.EqualTo(new[] { (0, 40), (40, 80) }));
+			Assert.That(RegisteredCount(source), Is.EqualTo(1));
+		}
+
+		[Test]
+		public void ASourceDisabledThroughATickAndATransitResumeWithOneContributionEach()
+		{
+			var consumer = StubActor(1, WPos.Zero);
+			var state = State(consumer);
+			var actor = StubActor(10, new WPos(3000, 0, 0));
+			var mine = StubPlayer("AuraTestMine");
+			var enemy = StubPlayer("AuraTestEnemy");
+			mine.EnemyPlayersMask = enemy.PlayerMask;
+			SetOwner(actor, mine);
+			SetOwner(consumer, enemy);
+			var source = Source(actor, VehicleAmounts);
+			var driven = (IConsumerDrivenAuraSource)source;
+			Register(source, consumer, state);
+
+			Tick(source, actor);
+			SetDisabled(source, actor, true);
+			Tick(source, actor);
+			Assert.That(state.Value, Is.EqualTo(40), "nothing while disabled through a source tick");
+			SetDisabled(source, actor, false);
+			Tick(source, actor);
+			Assert.That(state.Value, Is.EqualTo(80));
+
+			// A transit: the target leaves the reach (its trigger reports the exit) and comes back (the entry), one contribution per tick inside.
+			driven.RemoveConsumer(consumer);
+			MoveTo(consumer, new WPos(30000, 0, 0));
+			Tick(source, actor);
+			MoveTo(consumer, WPos.Zero);
+			Assert.That(driven.TryAddConsumer(consumer, state), Is.True);
+			Tick(source, actor);
+			Assert.That(state.Value, Is.EqualTo(120));
+		}
+
+		[Test]
+		public void ADisabledSpellKeepsTheIntervalPhaseOfTheSource()
+		{
+			var consumer = StubActor(1, WPos.Zero);
+			var state = State(consumer);
+			var actor = StubActor(10, new WPos(3000, 0, 0));
+			var source = Source(actor, VehicleAmounts, interval: 3);
+			Register(source, consumer, state);
+
+			Tick(source, actor);
+			Tick(source, actor);
+			Assert.That(state.Value, Is.Zero, "two enabled ticks of an interval of three");
+
+			SetDisabled(source, actor, true);
+			Tick(source, actor);
+			Tick(source, actor);
+			Tick(source, actor);
+			Assert.That(state.Value, Is.Zero, "disabled ticks do not advance the phase");
+
+			SetDisabled(source, actor, false);
+			Tick(source, actor);
+			Assert.That(state.Value, Is.EqualTo(40), "the third enabled tick fires: the phase survived the disabled spell, like the old aura");
+		}
+
+		[Test]
+		public void TheLegacyTriggerPathLosesAFastToggledSourceUntilReentryAndTheDrivenPathDoesNot()
+		{
+			// Characterisation of the reproduced S24 defect, kept only while the trigger path exists: disable and re-enable before the
+			// next source tick clears the trigger-fed set, the trigger's membership does not change, so no entry is raised again.
+			var legacy = BuildField(false);
+			var driven = BuildField(true);
+			foreach (var field in new[] { legacy, driven })
+			{
+				foreach (var (actor, aura) in field.Sources)
+					Tick(aura, actor);
+
+				SetDisabled(field.Sources[0].Aura, field.Sources[0].Actor, true);
+				SetDisabled(field.Sources[0].Aura, field.Sources[0].Actor, false);
+			}
+
+			var before = new[] { legacy.Consumers[0].State.Value, driven.Consumers[0].State.Value };
+			Assert.That(before[1], Is.EqualTo(before[0]), "equal until the toggle");
+
+			foreach (var field in new[] { legacy, driven })
+				foreach (var (actor, aura) in field.Sources)
+					Tick(aura, actor);
+
+			var distance = driven.Consumers[0].Actor.CenterPosition - driven.Sources[0].Actor.CenterPosition;
+			var lost = ExpectedSq(VehicleAmounts, distance.HorizontalLengthSquared);
+			Assert.That(lost, Is.GreaterThan(0), "the toggled source reaches the first consumer");
+			Assert.That(driven.Consumers[0].State.Value - legacy.Consumers[0].State.Value, Is.EqualTo(lost),
+				"the old path skips exactly the toggled source's contribution, the driven path charges it");
+		}
+
+		[Test]
+		public void FirstAndLastActiveTicksWithSeveralSourcesStartFromZeroAndKeepTheFirstMoversAttribution()
+		{
+			// The first-active-tick rule: no history is built before registration (nothing is charged while no consumer trait is active),
+			// the first charge is the first source tick after registration, and the old relaxation delay starts at that charge.
+			var consumer = StubActor(1, WPos.Zero);
+			var state = State(consumer);
+			var recorder = Record(state);
+			var nearActor = StubActor(10, new WPos(3000, 0, 0));
+			var farActor = StubActor(11, new WPos(7000, 0, 0));
+			var near = Source(nearActor, VehicleAmounts);
+			var far = Source(farActor, InfantryAmounts);
+
+			Tick(near, nearActor);
+			Tick(far, farActor);
+			Assert.That(state.Value, Is.Zero, "not registered: no charge, no callback, no attribution");
+			Assert.That(recorder.Calls, Is.Empty);
+			Assert.That(state.SourceActor, Is.Null);
+
+			Register(far, consumer, state);
+			Tick(near, nearActor);
+			Tick(far, farActor);
+			Assert.That(state.Value, Is.EqualTo(3));
+			Assert.That(state.SourceActor, Is.SameAs(farActor));
+			Assert.That(state.RelaxationDelayTicks, Is.EqualTo(10));
+
+			Register(near, consumer, state);
+			Tick(near, nearActor);
+			Tick(far, farActor);
+			Assert.That(state.Value, Is.EqualTo(46), "3 + 40 + 3");
+			Assert.That(state.SourceActor, Is.SameAs(farActor), "the first mover keeps the attribution while the value stays above the baseline");
+
+			((IConsumerDrivenAuraSource)far).RemoveConsumer(consumer);
+			((IConsumerDrivenAuraSource)near).RemoveConsumer(consumer);
+			Tick(near, nearActor);
+			Tick(far, farActor);
+			Assert.That(state.Value, Is.EqualTo(46), "the last active tick was the previous one");
+			Assert.That(recorder.Calls, Is.EqualTo(new[] { (0, 3), (3, 43), (43, 46) }));
+		}
+
+		[Test]
+		public void ACapturedConsumerReadsItsRelationshipAgainOnReentryAllyToEnemyAndBack()
+		{
+			var mine = StubPlayer("AuraTestMine");
+			var enemy = StubPlayer("AuraTestEnemy");
+			var friend = StubPlayer("AuraTestFriend");
+			mine.EnemyPlayersMask = enemy.PlayerMask;
+			mine.AlliedPlayersMask = friend.PlayerMask;
+
+			var world = StubWorld(EmptyMap());
+			var sourceActor = StubActor(10, WPos.Zero, world);
+			SetOwner(sourceActor, mine);
+			var aura = Source(sourceActor, VehicleAmounts);
+			AddSource(world, sourceActor, aura);
+
+			var target = StubActor(1, new WPos(3000, 0, 0), world);
+			SetOwner(target, friend);
+			var state = State(target);
+			var trait = Consumer(target, state);
+			Invoke(trait, "TraitEnabled", target);
+
+			// The finding trigger reports the source: an ally is not registered.
+			Enter(trait, sourceActor);
+			Tick(aura, sourceActor);
+			Assert.That(state.Value, Is.Zero);
+			Assert.That(trait.SourceCount, Is.Zero);
+
+			// Captured by the enemy: Actor.ChangeOwnerSync removes it from the world, changes the owner and adds it again; the consumer's
+			// new trigger reports the source on its first scan.
+			((INotifyRemovedFromWorld)trait).RemovedFromWorld(target);
+			SetOwner(target, enemy);
+			((INotifyAddedToWorld)trait).AddedToWorld(target);
+			Enter(trait, sourceActor);
+			Tick(aura, sourceActor);
+			Assert.That(state.Value, Is.EqualTo(40), "enemy now: charged");
+			Assert.That(trait.SourceCount, Is.EqualTo(1));
+
+			// And back to a friend: unregistered at the removal, not registered again.
+			((INotifyRemovedFromWorld)trait).RemovedFromWorld(target);
+			Assert.That(RegisteredCount(aura), Is.Zero);
+			SetOwner(target, friend);
+			((INotifyAddedToWorld)trait).AddedToWorld(target);
+			Enter(trait, sourceActor);
+			Tick(aura, sourceActor);
+			Assert.That(state.Value, Is.EqualTo(40), "ally again: nothing more");
+			Assert.That(trait.SourceCount, Is.Zero);
+		}
+
+		[Test]
+		public void ACapturedSourceReadsItsRelationshipsAgainWhenItIsAddedBack()
+		{
+			var mine = StubPlayer("AuraTestMine");
+			var enemy = StubPlayer("AuraTestEnemy");
+			var friend = StubPlayer("AuraTestFriend");
+			mine.EnemyPlayersMask = enemy.PlayerMask;
+			mine.AlliedPlayersMask = friend.PlayerMask;
+			enemy.EnemyPlayersMask = mine.PlayerMask.Union(friend.PlayerMask);
+
+			var map = EmptyMap();
+			var world = StubWorld(map);
+			var sourceActor = StubActor(10, WPos.Zero, world);
+			SetOwner(sourceActor, mine);
+			var aura = Source(sourceActor, VehicleAmounts);
+			AddSource(world, sourceActor, aura);
+
+			// Two active consumers in reach: an enemy of the source's owner and an ally of it.
+			var foe = StubActor(1, new WPos(3000, 0, 0), world);
+			var ally = StubActor(2, new WPos(4000, 0, 0), world);
+			SetOwner(foe, enemy);
+			SetOwner(ally, friend);
+			var foeState = State(foe);
+			var allyState = State(ally);
+			var foeTrait = Consumer(foe, foeState);
+			var allyTrait = Consumer(ally, allyState);
+			foreach (var (actor, trait) in new[] { (foe, foeTrait), (ally, allyTrait) })
+			{
+				AddSource(world, actor, trait);
+				AddToBin(map, actor);
+				Invoke(trait, "TraitEnabled", actor);
+			}
+
+			Enter(foeTrait, sourceActor);
+			Enter(allyTrait, sourceActor);
+			Tick(aura, sourceActor);
+			Assert.That(foeState.Value, Is.EqualTo(Expected(VehicleAmounts, 3000)), "the enemy is charged");
+			Assert.That(allyState.Value, Is.Zero, "the ally is not");
+
+			// The source is captured by the enemy's side: it leaves the world, changes owner and returns inside one tick, so no consumer
+			// trigger reports anything. The source finds its consumers again by itself.
+			((INotifyRemovedFromWorld)aura).RemovedFromWorld(sourceActor);
+			SetOwner(sourceActor, enemy);
+			((INotifyOwnerChanged)aura).OnOwnerChanged(sourceActor, mine, enemy);
+			((INotifyAddedToWorld)aura).AddedToWorld(sourceActor);
+
+			Assert.That(RegisteredCount(aura), Is.EqualTo(1), "the former enemy is now an ally of the source's owner, the former ally an enemy");
+			Tick(aura, sourceActor);
+			Assert.That(foeState.Value, Is.EqualTo(Expected(VehicleAmounts, 3000)), "no longer charged");
+			Assert.That(allyState.Value, Is.EqualTo(Expected(VehicleAmounts, 4000)), "now charged");
+			Assert.That(foeTrait.SourceCount, Is.Zero);
+			Assert.That(allyTrait.SourceCount, Is.EqualTo(1));
+
+			// An owner change of a source that is not consumer-driven does nothing here.
+			var legacyActor = StubActor(11, WPos.Zero, world);
+			SetOwner(legacyActor, mine);
+			var legacy = Source(legacyActor, VehicleAmounts, false);
+			((INotifyOwnerChanged)legacy).OnOwnerChanged(legacyActor, mine, enemy);
+			Assert.That((bool)Get(legacy, "ownerChanged"), Is.False);
 		}
 	}
 }
