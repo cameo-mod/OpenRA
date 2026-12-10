@@ -24,6 +24,7 @@ namespace OpenRA.Test
 		{
 			var map = (ActorMap)RuntimeHelpers.GetUninitializedObject(typeof(ActorMap));
 			foreach (var name in new[] { "cellTriggers", "cellTriggerInfluence", "proximityTriggers",
+				"cellTriggerSnapshot", "proximityTriggerSnapshot",
 				"addActorPosition", "removeActorPosition", "actorBins", "removalBins" })
 				Set(map, name, Activator.CreateInstance(Field(map, name).FieldType));
 
