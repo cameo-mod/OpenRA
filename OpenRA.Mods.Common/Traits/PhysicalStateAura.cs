@@ -96,6 +96,7 @@ namespace OpenRA.Mods.Common.Traits
 		readonly HashSet<Actor> affectedActors = new();
 
 		int proximityTrigger;
+		bool triggerRegistered;
 		int tickCount;
 		WPos cachedPosition;
 		WDist cachedRange;
@@ -116,13 +117,41 @@ namespace OpenRA.Mods.Common.Traits
 		void INotifyAddedToWorld.AddedToWorld(Actor self)
 		{
 			cachedPosition = self.CenterPosition;
-			proximityTrigger = self.World.ActorMap.AddProximityTrigger(cachedPosition, cachedRange, cachedVRange, ActorEntered, ActorExited);
+			if (cachedRange.Length > 0)
+				RegisterTrigger();
 		}
 
 		void INotifyRemovedFromWorld.RemovedFromWorld(Actor self)
 		{
-			self.World.ActorMap.RemoveProximityTrigger(proximityTrigger);
+			RetireTrigger();
 			affectedActors.Clear();
+		}
+
+		// The proximity trigger exists only while the aura has range. A disabled one (range zero) has nobody to
+		// find, and every registered trigger is rescanned whenever any actor moves in its bin, so it is
+		// registered when the range first becomes non-zero and retired once it has settled at zero.
+		// Each trigger is added, moved and retired through these three methods (add once, remove once).
+		void RegisterTrigger()
+		{
+			proximityTrigger = self.World.ActorMap.AddProximityTrigger(cachedPosition, cachedRange, cachedVRange, ActorEntered, ActorExited);
+			triggerRegistered = true;
+		}
+
+		void RetireTrigger()
+		{
+			if (!triggerRegistered)
+				return;
+
+			triggerRegistered = false;
+			self.World.ActorMap.RemoveProximityTrigger(proximityTrigger);
+		}
+
+		void MoveTrigger()
+		{
+			if (triggerRegistered)
+				self.World.ActorMap.UpdateProximityTrigger(proximityTrigger, cachedPosition, cachedRange, cachedVRange);
+			else if (cachedRange.Length > 0)
+				RegisterTrigger();
 		}
 
 		protected override void TraitEnabled(Actor self)
@@ -140,6 +169,15 @@ namespace OpenRA.Mods.Common.Traits
 
 		void ITick.Tick(Actor self)
 		{
+			// Disabled and settled at zero range: nothing can be in range, so there is no trigger and no per-tick
+			// work. The tick right after the range went to zero does not get here yet: its trigger update
+			// has to run its own exit pass first, so the exits keep their timing.
+			if (desiredRange.Length == 0 && cachedRange.Length == 0)
+			{
+				RetireTrigger();
+				return;
+			}
+
 			var pos = self.CenterPosition;
 			var rangeChanged = desiredRange != cachedRange || desiredVRange != cachedVRange;
 
@@ -153,7 +191,7 @@ namespace OpenRA.Mods.Common.Traits
 				cachedPosition = pos;
 				cachedRange = desiredRange;
 				cachedVRange = desiredVRange;
-				self.World.ActorMap.UpdateProximityTrigger(proximityTrigger, cachedPosition, cachedRange, cachedVRange);
+				MoveTrigger();
 			}
 
 			if (IsTraitDisabled || (!Info.UseFalloff && Info.AmountPerTick == 0))
@@ -175,7 +213,7 @@ namespace OpenRA.Mods.Common.Traits
 				cachedPosition = self.CenterPosition;
 				cachedRange = desiredRange;
 				cachedVRange = desiredVRange;
-				self.World.ActorMap.UpdateProximityTrigger(proximityTrigger, cachedPosition, cachedRange, cachedVRange);
+				MoveTrigger();
 			}
 		}
 
