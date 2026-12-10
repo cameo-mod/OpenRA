@@ -94,7 +94,13 @@ namespace OpenRA.Mods.Common.Traits
 				{
 					foreach (var t in tickModules)
 						if (t.IsTraitEnabled())
+						{
+							// SIM-AGG-01: one BotModule span per module (a static bool read when aggregation is off).
+							// It runs inside this trait's own Tick row, which subtracts it from its exclusive time.
+							var moduleStart = SimAgg.Begin();
 							t.BotTick(this);
+							SimAgg.End(moduleStart, SimPass.BotModule, t);
+						}
 				});
 			}
 
