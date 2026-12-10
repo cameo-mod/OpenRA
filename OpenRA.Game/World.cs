@@ -442,9 +442,11 @@ namespace OpenRA
 
 			// Allow users to pause the shellmap via the settings menu
 			// Some traits initialize important state during the first tick, so we must allow it to tick at least once
+			var simAggStart = 0L;
 			if (!Paused && (Type != WorldType.Shellmap || !gameSettings.PauseShellmap || WorldTick == 0))
 			{
 				WorldTick++;
+				simAggStart = SimAgg.BeginTick(WorldTick);
 
 				using (new PerfSample("tick_actors"))
 					foreach (var a in actors.Values)
@@ -456,14 +458,23 @@ namespace OpenRA
 			}
 
 			while (frameEndActions.Count != 0)
-				frameEndActions.Dequeue()(this);
+			{
+				var action = frameEndActions.Dequeue();
+				var frameEndStart = SimAgg.Begin();
+				action(this);
+				SimAgg.End(frameEndStart, SimPass.FrameEnd, frameEndStart == 0 ? null : SimAgg.OwnerOf(action));
+			}
+
+			SimAgg.EndTick(simAggStart);
 		}
 
 		// For things that want to update their render state once per tick, ignoring pause state
 		public void TickRender(WorldRenderer wr)
 		{
 			ApplyToActorsWithTraitTimed<ITickRender>((actor, trait) => trait.TickRender(wr, actor), "Render");
+			var spatialStart = SimAgg.Begin();
 			ScreenMap.TickRender();
+			SimAgg.End(spatialStart, SimPass.Spatial, ScreenMap);
 		}
 
 		public IEnumerable<Actor> Actors => actors.Values;

@@ -269,7 +269,10 @@ namespace OpenRA.Network
 					if (World.Players[i].WinState == WinState.Lost)
 						defeatState |= 1UL << i;
 
-				Connection.SendSync(NetFrameNumber, World.SyncHash(), defeatState);
+				var syncStart = SimAgg.Begin();
+				var syncHash = World.SyncHash();
+				SimAgg.End(syncStart, SimPass.SyncHash, World);
+				Connection.SendSync(NetFrameNumber, syncHash, defeatState);
 			}
 			else
 				Connection.SendSync(NetFrameNumber, 0, 0);
@@ -298,6 +301,14 @@ namespace OpenRA.Network
 		}
 
 		public bool TryTick()
+		{
+			var ordersStart = SimAgg.Begin();
+			var willTick = TryTickCore();
+			SimAgg.End(ordersStart, SimPass.Orders, this);
+			return willTick;
+		}
+
+		bool TryTickCore()
 		{
 			var shouldTick = true;
 

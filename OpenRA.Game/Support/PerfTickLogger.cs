@@ -21,11 +21,13 @@ namespace OpenRA.Support
 		static long durationThresholdTicks = PerfTimer.MillisToTicks(Game.Settings.Debug.LongTickThresholdMs);
 
 		/// <summary>Retrieve the current timestamp.</summary>
-		/// <returns>TimestampDisabled if performance logging is disabled.</returns>
+		/// <returns>TimestampDisabled if neither performance logging nor SimAgg aggregation is enabled.</returns>
 		public static long GetTimestamp()
 		{
+			// SIM-AGG-01: aggregation is a second consumer of the same timestamps. Off, it costs this one static read.
+			var aggregating = SimAgg.Enabled;
 			var settings = Game.Settings.Debug;
-			if (!settings.EnableSimulationPerfLogging)
+			if (!aggregating && !settings.EnableSimulationPerfLogging)
 				return TimestampDisabled;
 
 			// TODO: Let settings notify listeners on changes
@@ -34,6 +36,9 @@ namespace OpenRA.Support
 				durationThresholdMs = Game.Settings.Debug.LongTickThresholdMs;
 				durationThresholdTicks = PerfTimer.MillisToTicks(durationThresholdMs);
 			}
+
+			if (aggregating)
+				SimAgg.StartChain();
 
 			return Stopwatch.GetTimestamp();
 		}
@@ -46,7 +51,11 @@ namespace OpenRA.Support
 				return TimestampDisabled;
 
 			var currentTimetamp = Stopwatch.GetTimestamp();
-			if (currentTimetamp - startTimestamp > durationThresholdTicks)
+			if (SimAgg.Enabled)
+				SimAgg.RecordChain(name, item, currentTimetamp - startTimestamp);
+
+			// A timestamp can now also exist for aggregation alone, so the log setting is checked here too.
+			if (currentTimetamp - startTimestamp > durationThresholdTicks && Game.Settings.Debug.EnableSimulationPerfLogging)
 				PerfTimer.LogLongTick(startTimestamp, currentTimetamp, name, item);
 
 			return currentTimetamp;

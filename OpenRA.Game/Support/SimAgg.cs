@@ -1,0 +1,481 @@
+#region Copyright & License Information
+/*
+ * Copyright (c) The OpenRA Developers and Contributors
+ * This file is part of OpenRA, which is free software. It is made
+ * available to you under the terms of the GNU General Public License
+ * as published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version. For more
+ * information, see COPYING.
+ */
+#endregion
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+
+namespace OpenRA.Support
+{
+	/// <summary>The phases SIM-AGG separates. WorldTick is the root span around the simulation step; the passes flagged below run inside it.</summary>
+	public enum SimPass
+	{
+		/// <summary>Activity.TickOuter, per actor (inside WorldTick).</summary>
+		Activity,
+
+		/// <summary>ITick traits (inside WorldTick).</summary>
+		Trait,
+
+		/// <summary>Projectiles and other effects (inside WorldTick).</summary>
+		Effect,
+
+		/// <summary>Bot modules, timed by the mod with Begin/End (inside the owning bot trait's Trait row).</summary>
+		BotModule,
+
+		/// <summary>World.AddFrameEndTask actions (inside WorldTick).</summary>
+		FrameEnd,
+
+		/// <summary>The whole simulation step.</summary>
+		WorldTick,
+
+		/// <summary>ITickRender traits (outside WorldTick).</summary>
+		Render,
+
+		/// <summary>ScreenMap.TickRender and other spatial/shroud bookkeeping timed explicitly (outside WorldTick).</summary>
+		Spatial,
+
+		/// <summary>Order exchange and processing (outside WorldTick).</summary>
+		Orders,
+
+		/// <summary>World.SyncHash (inside Orders).</summary>
+		SyncHash,
+
+		/// <summary>A chain label SimAgg does not know.</summary>
+		Other,
+	}
+
+	/// <summary>
+	/// SIM-AGG-01: per-window aggregation of simulation time by pass and by trait/activity/effect type.
+	///
+	/// Off by default. When off, every entry point is one static bool read and returns at once; nothing is
+	/// allocated (the tables are created by the first Enable). When on, the existing PerfTickLogger hooks feed
+	/// the Activity/Trait/Effect/Render passes (chain timing: each LogLongTick closes the previous item and
+	/// opens the next), and explicit Begin/End spans feed the others (orders, sync hash, frame-end, spatial,
+	/// bot modules, the whole world tick). Counters are preallocated arrays keyed by a numeric slot per
+	/// concrete type, so a recorded call is a dictionary lookup and a few array writes.
+	///
+	/// Every row has an inclusive and an exclusive time. Exclusive = inclusive minus the explicit spans that
+	/// ran directly inside it. Known limit: a chain item that runs another chain loop (an activity run from
+	/// inside a trait tick) is counted in both rows, so the outer exclusive time is an upper bound there.
+	///
+	/// Slow-call records rotate with the window: the K slowest single calls of the current window, cleared at
+	/// every flush, so a burst in the opening cannot fill a global cap and hide the rest of the game.
+	/// The simulation thread is the only caller; there is no locking.
+	/// </summary>
+	public static class SimAgg
+	{
+		const int Capacity = 2048;
+		const int PassCount = (int)SimPass.Other + 1;
+		const int MaxDepth = 64;
+		const int SlowRecords = 16;
+
+		static bool enabled;
+
+		static long[] inclusive;
+		static long[] exclusive;
+		static long[] maxTicks;
+		static int[] calls;
+
+		static readonly Dictionary<Type, int> SlotOf = new(256);
+		static readonly Type[] SlotType = new Type[Capacity];
+		static int slotCount = 1; // slot 0: no owner, or the table is full
+		static long overflowCalls;
+
+		static readonly long[] ChildStack = new long[MaxDepth];
+		static int depth;
+		static long chainChild;
+		static int chainDepth;
+
+		struct SlowCall
+		{
+			public long Ticks;
+			public int Slot;
+			public SimPass Pass;
+			public int Tick;
+		}
+
+		static readonly SlowCall[] SlowTable = new SlowCall[SlowRecords];
+		static int slowCount;
+		static long slowMinTicks;
+
+		static int currentTick;
+		static int windowNumber;
+		static int windowStartTick;
+		static int windowWorldTicks;
+		static long windowStartStamp;
+		static long gcStartPauseTicks;
+		static long gcStartAllocated;
+		static int gcStartGen0;
+		static int gcStartGen1;
+		static int gcStartGen2;
+
+		public static bool Enabled => enabled;
+
+		/// <summary>Switches aggregation on or off. The first Enable allocates the tables; Enable(true) starts a fresh window.</summary>
+		public static void Enable(bool on)
+		{
+			if (on)
+			{
+				if (inclusive == null)
+				{
+					inclusive = new long[Capacity * PassCount];
+					exclusive = new long[Capacity * PassCount];
+					maxTicks = new long[Capacity * PassCount];
+					calls = new int[Capacity * PassCount];
+				}
+
+				enabled = true;
+				windowNumber = 0;
+				Reset();
+			}
+			else
+				enabled = false;
+		}
+
+		/// <summary>Clears every counter, the slow records and the open-span state, and starts a new window.</summary>
+		public static void Reset()
+		{
+			if (inclusive != null)
+			{
+				Array.Clear(inclusive);
+				Array.Clear(exclusive);
+				Array.Clear(maxTicks);
+				Array.Clear(calls);
+			}
+
+			Array.Clear(SlowTable);
+			slowCount = 0;
+			slowMinTicks = 0;
+			overflowCalls = 0;
+			depth = 0;
+			chainChild = 0;
+			chainDepth = 0;
+			windowWorldTicks = 0;
+			windowStartTick = currentTick;
+			windowStartStamp = Stopwatch.GetTimestamp();
+			gcStartPauseTicks = GC.GetTotalPauseDuration().Ticks;
+			gcStartAllocated = GC.GetTotalAllocatedBytes(false);
+			gcStartGen0 = GC.CollectionCount(0);
+			gcStartGen1 = GC.CollectionCount(1);
+			gcStartGen2 = GC.CollectionCount(2);
+		}
+
+		// ---- explicit spans -----------------------------------------------------------------------------
+
+		/// <summary>Opens a span. Returns 0 when aggregation is off; pass the result to End unchanged.</summary>
+		public static long Begin()
+		{
+			if (!enabled)
+				return 0;
+
+			if (depth < MaxDepth)
+				ChildStack[depth] = 0;
+
+			depth++;
+			return Stopwatch.GetTimestamp();
+		}
+
+		public static void End(long start, SimPass pass, object owner)
+		{
+			if (start != 0)
+				End(start, pass, owner?.GetType());
+		}
+
+		/// <summary>Closes a span opened by Begin. A span that was opened while aggregation was on is closed even if it has been switched off since.</summary>
+		public static void End(long start, SimPass pass, Type type)
+		{
+			if (start == 0)
+				return;
+
+			var incl = Stopwatch.GetTimestamp() - start;
+			long child = 0;
+			if (depth > 0)
+			{
+				depth--;
+				if (depth < MaxDepth)
+					child = ChildStack[depth];
+			}
+
+			if (depth > 0 && depth - 1 < MaxDepth)
+				ChildStack[depth - 1] += incl;
+
+			// A span directly inside the running chain item is that item's child; deeper ones are already inside a span that is.
+			if (depth == chainDepth)
+				chainChild += incl;
+
+			if (!enabled)
+				return;
+
+			Record(pass, SlotFor(type), incl, Math.Max(0, incl - child));
+		}
+
+		/// <summary>The type that identifies a frame-end action: its closure class (nested in the declaring type) or its declaring type.</summary>
+		public static Type OwnerOf(Delegate action)
+		{
+			return action.Target?.GetType() ?? action.Method.DeclaringType;
+		}
+
+		// ---- the simulation step -----------------------------------------------------------------------
+
+		/// <summary>Opens the WorldTick root span for the given world tick. Returns 0 when off.</summary>
+		public static long BeginTick(int worldTick)
+		{
+			if (!enabled)
+				return 0;
+
+			// A span left open by an exception must not leak into the next tick.
+			depth = 0;
+			chainChild = 0;
+			chainDepth = 0;
+			currentTick = worldTick;
+			return Begin();
+		}
+
+		public static void EndTick(long start)
+		{
+			if (start == 0)
+				return;
+
+			End(start, SimPass.WorldTick, typeof(World));
+			windowWorldTicks++;
+		}
+
+		// ---- chain timing (PerfTickLogger) -----------------------------------------------------------
+
+		/// <summary>Called by PerfTickLogger.GetTimestamp when on: a new chain loop starts here.</summary>
+		public static void StartChain()
+		{
+			chainChild = 0;
+			chainDepth = depth;
+		}
+
+		/// <summary>Called by PerfTickLogger.LogLongTick when on: closes the chain item that ran for the given ticks.</summary>
+		public static void RecordChain(string passName, object item, long incl)
+		{
+			var excl = incl - chainChild;
+			chainChild = 0;
+			Record(PassFromName(passName), SlotFor(item?.GetType()), incl, excl < 0 ? 0 : excl);
+		}
+
+		static SimPass PassFromName(string name)
+		{
+			switch (name)
+			{
+				case "Activity": return SimPass.Activity;
+				case "Trait": return SimPass.Trait;
+				case "Effect": return SimPass.Effect;
+				case "Render": return SimPass.Render;
+				default: return SimPass.Other;
+			}
+		}
+
+		// ---- recording ------------------------------------------------------------------------------------
+
+		static int SlotFor(Type type)
+		{
+			if (type == null)
+				return 0;
+
+			if (SlotOf.TryGetValue(type, out var slot))
+				return slot;
+
+			if (slotCount >= Capacity)
+				return 0;
+
+			slot = slotCount++;
+			SlotType[slot] = type;
+			SlotOf[type] = slot;
+			return slot;
+		}
+
+		static void Record(SimPass pass, int slot, long incl, long excl)
+		{
+			if (slot == 0 && slotCount >= Capacity)
+				overflowCalls++;
+
+			var i = slot * PassCount + (int)pass;
+			calls[i]++;
+			inclusive[i] += incl;
+			exclusive[i] += excl;
+			if (incl > maxTicks[i])
+				maxTicks[i] = incl;
+
+			if (incl > slowMinTicks)
+				InsertSlow(incl, slot, pass);
+		}
+
+		static void InsertSlow(long ticks, int slot, SimPass pass)
+		{
+			var entry = new SlowCall { Ticks = ticks, Slot = slot, Pass = pass, Tick = currentTick };
+			if (slowCount < SlowRecords)
+				SlowTable[slowCount++] = entry;
+			else
+			{
+				var min = 0;
+				for (var k = 1; k < SlowRecords; k++)
+					if (SlowTable[k].Ticks < SlowTable[min].Ticks)
+						min = k;
+
+				SlowTable[min] = entry;
+			}
+
+			if (slowCount < SlowRecords)
+			{
+				slowMinTicks = 0;
+				return;
+			}
+
+			var lowest = SlowTable[0].Ticks;
+			for (var k = 1; k < SlowRecords; k++)
+				if (SlowTable[k].Ticks < lowest)
+					lowest = SlowTable[k].Ticks;
+
+			slowMinTicks = lowest;
+		}
+
+		// ---- reading --------------------------------------------------------------------------------------
+
+		/// <summary>Per-pass totals of the current window. Exclusive sums do not double count; the WorldTick row is the whole step.</summary>
+		public static (long Calls, long InclusiveTicks, long ExclusiveTicks, long MaxTicks) PassTotals(SimPass pass)
+		{
+			if (inclusive == null)
+				return default;
+
+			long c = 0, incl = 0, excl = 0, max = 0;
+			for (var slot = 0; slot < slotCount; slot++)
+			{
+				var i = slot * PassCount + (int)pass;
+				c += calls[i];
+				incl += inclusive[i];
+				excl += exclusive[i];
+				if (maxTicks[i] > max)
+					max = maxTicks[i];
+			}
+
+			return (c, incl, excl, max);
+		}
+
+		static bool RunsInsideWorldTick(SimPass pass)
+		{
+			return pass == SimPass.Activity || pass == SimPass.Trait || pass == SimPass.Effect
+				|| pass == SimPass.BotModule || pass == SimPass.FrameEnd;
+		}
+
+		static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
+
+		static string F(double value) => value.ToString("F3", CultureInfo.InvariantCulture);
+
+		static string TypeName(int slot)
+		{
+			if (slot == 0)
+				return "(none)";
+
+			return SlotType[slot]?.FullName ?? "(unknown)";
+		}
+
+		/// <summary>
+		/// Formats the current window as single-line key=value records and starts the next window.
+		/// The caller adds its own scale fields (actor counts, trigger counts) through <paramref name="scale"/>.
+		/// Lines: window, gc, scale, pass (one per pass), row (top rows by exclusive time), slow (rotating records), unattributed.
+		/// </summary>
+		public static List<string> TakeWindow(int topRows, IEnumerable<KeyValuePair<string, long>> scale)
+		{
+			var lines = new List<string>();
+			if (inclusive == null)
+				return lines;
+
+			var now = Stopwatch.GetTimestamp();
+			var wallMs = Ms(now - windowStartStamp);
+			var world = PassTotals(SimPass.WorldTick);
+			windowNumber++;
+
+			lines.Add("window n=" + windowNumber.ToString(CultureInfo.InvariantCulture)
+				+ " tick_from=" + windowStartTick.ToString(CultureInfo.InvariantCulture)
+				+ " tick_to=" + currentTick.ToString(CultureInfo.InvariantCulture)
+				+ " world_ticks=" + windowWorldTicks.ToString(CultureInfo.InvariantCulture)
+				+ " wall_ms=" + F(wallMs)
+				+ " world_tick_total_ms=" + F(Ms(world.InclusiveTicks))
+				+ " world_tick_mean_ms=" + F(world.Calls == 0 ? 0 : Ms(world.InclusiveTicks) / world.Calls)
+				+ " world_tick_max_ms=" + F(Ms(world.MaxTicks)));
+
+			var pause = TimeSpan.FromTicks(GC.GetTotalPauseDuration().Ticks - gcStartPauseTicks).TotalMilliseconds;
+			var heap = GC.GetGCMemoryInfo();
+			lines.Add("gc gen0=" + (GC.CollectionCount(0) - gcStartGen0).ToString(CultureInfo.InvariantCulture)
+				+ " gen1=" + (GC.CollectionCount(1) - gcStartGen1).ToString(CultureInfo.InvariantCulture)
+				+ " gen2=" + (GC.CollectionCount(2) - gcStartGen2).ToString(CultureInfo.InvariantCulture)
+				+ " pause_ms=" + F(pause)
+				+ " alloc_mb=" + F((GC.GetTotalAllocatedBytes(false) - gcStartAllocated) / 1048576.0)
+				+ " heap_mb=" + F(heap.HeapSizeBytes / 1048576.0)
+				+ " fragmented_mb=" + F(heap.FragmentedBytes / 1048576.0));
+
+			if (scale != null)
+			{
+				var scaleLine = "scale";
+				foreach (var kv in scale)
+					scaleLine += " " + kv.Key + "=" + kv.Value.ToString(CultureInfo.InvariantCulture);
+
+				lines.Add(scaleLine);
+			}
+
+			long insideExcl = 0;
+			for (var p = 0; p < PassCount; p++)
+			{
+				var pass = (SimPass)p;
+				var t = PassTotals(pass);
+				if (t.Calls == 0)
+					continue;
+
+				if (RunsInsideWorldTick(pass))
+					insideExcl += t.ExclusiveTicks;
+
+				lines.Add("pass " + pass + " calls=" + t.Calls.ToString(CultureInfo.InvariantCulture)
+					+ " incl_ms=" + F(Ms(t.InclusiveTicks)) + " excl_ms=" + F(Ms(t.ExclusiveTicks)) + " max_ms=" + F(Ms(t.MaxTicks)));
+			}
+
+			// What World.Tick spent that no row accounts for: the per-actor loop itself, delegates, anything not hooked.
+			lines.Add("unattributed world_tick_ms=" + F(Ms(world.InclusiveTicks - insideExcl))
+				+ " attributed_ms=" + F(Ms(insideExcl)));
+
+			var cells = new List<int>();
+			for (var slot = 0; slot < slotCount; slot++)
+				for (var p = 0; p < PassCount; p++)
+				{
+					var i = slot * PassCount + p;
+					if (calls[i] > 0 && p != (int)SimPass.WorldTick)
+						cells.Add(i);
+				}
+
+			cells.Sort((a, b) => exclusive[b].CompareTo(exclusive[a]));
+			for (var k = 0; k < cells.Count && k < topRows; k++)
+			{
+				var i = cells[k];
+				lines.Add("row " + (SimPass)(i % PassCount) + " " + TypeName(i / PassCount)
+					+ " calls=" + calls[i].ToString(CultureInfo.InvariantCulture)
+					+ " incl_ms=" + F(Ms(inclusive[i])) + " excl_ms=" + F(Ms(exclusive[i]))
+					+ " max_ms=" + F(Ms(maxTicks[i]))
+					+ " mean_us=" + F(Ms(inclusive[i]) * 1000.0 / calls[i]));
+			}
+
+			var slow = new List<SlowCall>(SlowTable.AsSpan(0, slowCount).ToArray());
+			slow.Sort((a, b) => b.Ticks.CompareTo(a.Ticks));
+			foreach (var s in slow)
+				lines.Add("slow " + s.Pass + " " + TypeName(s.Slot) + " ms=" + F(Ms(s.Ticks))
+					+ " tick=" + s.Tick.ToString(CultureInfo.InvariantCulture));
+
+			if (overflowCalls > 0)
+				lines.Add("overflow calls=" + overflowCalls.ToString(CultureInfo.InvariantCulture) + " capacity=" + Capacity.ToString(CultureInfo.InvariantCulture));
+
+			Reset();
+			return lines;
+		}
+	}
+}
