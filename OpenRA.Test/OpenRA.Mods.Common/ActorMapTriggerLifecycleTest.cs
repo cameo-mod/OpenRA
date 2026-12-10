@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using NUnit.Framework;
@@ -263,6 +264,104 @@ namespace OpenRA.Test
 			Assert.That(cellExits, Is.EqualTo(1));
 			Assert.That(map.ActiveProximityTriggers, Is.Zero);
 			Assert.That(map.ActiveCellTriggers, Is.Zero);
+		}
+
+		sealed class FixedOccupancy : IOccupySpace
+		{
+			WPos IOccupySpace.CenterPosition => WPos.Zero;
+			CPos IOccupySpace.TopLeft => CPos.Zero;
+			(CPos Cell, SubCell SubCell)[] IOccupySpace.OccupiedCells() => [];
+		}
+
+		static void AddActorToOnlyBin(ActorMap map, uint id)
+		{
+			var actor = ActorStub(id);
+			Set(actor, "<OccupiesSpace>k__BackingField", new FixedOccupancy());
+			typeof(Actor).GetProperty("IsInWorld", Fields).SetValue(actor, true);
+			var bin = ((Array)Get(map, "bins")).GetValue(0);
+			((IList)Get(bin, "Actors")).Add(actor);
+		}
+
+		[Test]
+		public void ProximityTriggerRescansAfterMovingItselfFromEntry()
+		{
+			var map = EmptyMap();
+			AddActorToOnlyBin(map, 1);
+			var id = -1;
+			var exits = 0;
+			id = map.AddProximityTrigger(WPos.Zero, new WDist(128), WDist.Zero,
+				_ => map.UpdateProximityTrigger(id, new WPos(4096, 0, 0), new WDist(128), WDist.Zero), _ => exits++);
+
+			Tick(map);
+			Assert.That(exits, Is.Zero);
+			Tick(map);
+			Assert.That(exits, Is.EqualTo(1));
+		}
+
+		[Test]
+		public void CellTriggerKeepsAnExitCallbackInvalidation()
+		{
+			var map = EmptyMap();
+			var id = -1;
+			id = map.AddCellTrigger([], null, _ => Set(Trigger(map, "cellTriggers", id), "Dirty", true));
+			AddCurrentActor(Trigger(map, "cellTriggers", id), ActorStub(1));
+
+			Tick(map);
+			Assert.That(Get(Trigger(map, "cellTriggers", id), "Dirty"), Is.True);
+			Tick(map);
+			Assert.That(Get(Trigger(map, "cellTriggers", id), "Dirty"), Is.False);
+		}
+
+		[Test]
+		public void ProximityTriggerCanRemoveItselfFromEntry()
+		{
+			var map = EmptyMap();
+			AddActorToOnlyBin(map, 1);
+			AddActorToOnlyBin(map, 2);
+			var id = -1;
+			var entries = 0;
+			id = map.AddProximityTrigger(WPos.Zero, new WDist(128), WDist.Zero, _ =>
+			{
+				entries++;
+				map.RemoveProximityTrigger(id);
+			}, null);
+
+			Tick(map);
+			Tick(map);
+			Assert.That(entries, Is.EqualTo(1));
+			Assert.That(map.ActiveProximityTriggers, Is.Zero);
+		}
+
+		[TestCase(false)]
+		[TestCase(true)]
+		public void SnapshotPreservesDictionaryOrderEvenWhenAnIdSlotWasReused(bool proximity)
+		{
+			var map = EmptyMap();
+			var calls = new List<int>();
+			var name = proximity ? "proximityTriggers" : "cellTriggers";
+			int Add()
+			{
+				var id = -1;
+				Action<Actor> onExit = _ => calls.Add(id);
+				id = proximity ? map.AddProximityTrigger(WPos.Zero, WDist.Zero, WDist.Zero, null, onExit)
+					: map.AddCellTrigger([], null, onExit);
+				return id;
+			}
+
+			Add();
+			var removed = Add();
+			Add();
+			if (proximity)
+				map.RemoveProximityTrigger(removed);
+			else
+				map.RemoveCellTrigger(removed);
+			Add();
+
+			var expected = ((IDictionary)Get(map, name)).Keys.Cast<int>().ToArray();
+			foreach (var id in expected)
+				AddCurrentActor(Trigger(map, name, id), ActorStub(1));
+			Tick(map);
+			Assert.That(calls, Is.EqualTo(expected));
 		}
 
 		[Test]

@@ -79,6 +79,9 @@ namespace OpenRA.Mods.Common.Traits
 				if (Removed || !Dirty)
 					return;
 
+				// Clear the work we are about to handle, leaving callback invalidations pending.
+				Dirty = false;
+
 				// PERF: Reuse collection to avoid allocations.
 				oldActors.Clear();
 				oldActors.UnionWith(currentActors);
@@ -105,8 +108,6 @@ namespace OpenRA.Mods.Common.Traits
 						if (Removed)
 							return;
 					}
-
-				Dirty = false;
 			}
 		}
 
@@ -154,6 +155,9 @@ namespace OpenRA.Mods.Common.Traits
 				if (Removed || !Dirty)
 					return;
 
+				// Clear the work we are about to handle, leaving callback invalidations pending.
+				Dirty = false;
+
 				// PERF: Reuse collection to avoid allocations.
 				oldActors.Clear();
 				oldActors.UnionWith(currentActors);
@@ -184,8 +188,6 @@ namespace OpenRA.Mods.Common.Traits
 						if (Removed)
 							return;
 					}
-
-				Dirty = false;
 			}
 
 			// Called exactly once, by ActorMap, when the trigger leaves the id tables and its bins.
