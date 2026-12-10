@@ -60,6 +60,24 @@ namespace OpenRA.Test
 		}
 
 		[Test]
+		public void SwitchingOnStartsAFreshWindowEvenIfItWasAlreadyOnFromAnEarlierWorld()
+		{
+			// The tables are static, so they outlive a world (shellmap, then a game, then the next game). A world that
+			// switches aggregation on gets zero counters, window number 1 and no slow records from the world before.
+			SimAgg.StartChain();
+			SimAgg.RecordChain("Trait", new TraitA(), 5000);
+			SimAgg.TakeWindow(5, null);
+			SimAgg.RecordChain("Trait", new TraitA(), 7000);
+
+			SimAgg.Enable(true);
+
+			Assert.That(SimAgg.PassTotals(SimPass.Trait).Calls, Is.Zero);
+			var lines = SimAgg.TakeWindow(5, null);
+			Assert.That(Line(lines, "window n="), Does.StartWith("window n=1 "));
+			Assert.That(lines.Any(l => l.StartsWith("slow ", System.StringComparison.Ordinal)), Is.False);
+		}
+
+		[Test]
 		public void ChainItemsAreCountedPerPassAndPerType()
 		{
 			SimAgg.StartChain();
@@ -78,8 +96,9 @@ namespace OpenRA.Test
 			Assert.That(SimAgg.PassTotals(SimPass.Other).Calls, Is.EqualTo(1), "an unknown chain label is not lost");
 		}
 
+		// OrderManager.TryTick opens the Orders span and ProcessOrders runs World.SyncHash inside it as a SyncHash span.
 		[Test]
-		public void AnExplicitSpanIsExcludedFromItsExplicitParent()
+		public void SyncHashInsideOrdersIsSubtractedFromTheOrdersExclusiveTime()
 		{
 			var outer = SimAgg.Begin();
 			var inner = SimAgg.Begin();

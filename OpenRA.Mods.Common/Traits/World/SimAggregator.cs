@@ -56,6 +56,9 @@ namespace OpenRA.Mods.Common.Traits
 				return;
 
 			Log.AddChannel(info.LogChannel, info.LogChannel + ".log");
+
+			// SimAgg is static and outlives a world: Enable(true) clears every counter, the slow records, the open spans and
+			// the window number, so nothing from the shellmap or an earlier game leaks into this one.
 			SimAgg.Enable(true);
 			running = true;
 			Log.Write(info.LogChannel, "start window_ticks=" + info.WindowTicks.ToString(CultureInfo.InvariantCulture)
