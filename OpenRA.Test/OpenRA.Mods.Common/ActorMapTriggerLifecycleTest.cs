@@ -20,7 +20,7 @@ namespace OpenRA.Test
 		static object Get(object target, string name) => Field(target, name).GetValue(target);
 
 		// The trigger tests need one empty spatial bin, not a live World or game.
-		static ActorMap EmptyMap()
+		internal static ActorMap EmptyMap()
 		{
 			var map = (ActorMap)RuntimeHelpers.GetUninitializedObject(typeof(ActorMap));
 			foreach (var name in new[] { "cellTriggers", "cellTriggerInfluence", "proximityTriggers",

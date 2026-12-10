@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -114,6 +115,86 @@ namespace OpenRA.Test
 			trait.UnitProducedByOther(source, source, target, null, null);
 			Assert.That(tokens[target], Is.EqualTo(42));
 			Assert.That(tokens, Has.Count.EqualTo(1));
+		}
+
+		static (ProximityExternalCondition Trait, Actor Source, Actor Target, ActorMap Map) GrantFixture()
+		{
+			var (source, target) = CallbackActors(new WPos(1, 0, 0));
+			var world = source.World;
+			var actorMap = ActorMapTriggerLifecycleTest.EmptyMap();
+			SetField(world, "ActorMap", actorMap);
+			var traitDictField = typeof(World).GetField("TraitDict", Flags);
+			var traitDict = Activator.CreateInstance(traitDictField.FieldType, true);
+			traitDictField.SetValue(world, traitDict);
+			SetField(target, "World", world);
+			foreach (var name in new[] { "conditionStates", "conditionTokens", "conditionCache" })
+			{
+				var field = typeof(Actor).GetField(name, Flags);
+				field.SetValue(target, Activator.CreateInstance(field.FieldType));
+			}
+
+			SetField(target, "nextConditionToken", 1);
+			var owner = (Player)RuntimeHelpers.GetUninitializedObject(typeof(Player));
+			var ownerProperty = typeof(Actor).GetProperty("Owner", Flags);
+			ownerProperty.SetValue(source, owner);
+			ownerProperty.SetValue(target, owner);
+
+			const string Condition = "aura";
+			var info = new ProximityExternalConditionInfo();
+			SetField(info, nameof(info.Condition), Condition);
+			var externalInfo = new ExternalConditionInfo();
+			SetField(externalInfo, nameof(externalInfo.Condition), Condition);
+			traitDict.GetType().GetMethod("AddTrait", Flags).Invoke(traitDict, [target, new ExternalCondition(externalInfo)]);
+
+			var trait = new ProximityExternalCondition(source, info);
+			SetField(trait, "cachedRange", info.Range);
+			((INotifyAddedToWorld)trait).AddedToWorld(source);
+			return (trait, source, target, actorMap);
+		}
+
+		[Test]
+		public void EligibleProductionGrantsExactlyOneLiveToken()
+		{
+			var (trait, source, target, _) = GrantFixture();
+			trait.UnitProducedByOther(source, source, target, null, null);
+			var token = Tokens(trait)[target];
+			trait.UnitProducedByOther(source, source, target, null, null);
+			Assert.That(Tokens(trait)[target], Is.EqualTo(token));
+			Assert.That(target.TokenValid(token), Is.True);
+			Assert.That(target.TokenValid(token + 1), Is.False);
+		}
+
+		[Test]
+		public void LosingTheAllowedRelationshipRevokesTheLiveToken()
+		{
+			var (trait, source, target, _) = GrantFixture();
+			trait.UnitProducedByOther(source, source, target, null, null);
+			var token = Tokens(trait)[target];
+			var neutral = (Player)RuntimeHelpers.GetUninitializedObject(typeof(Player));
+			typeof(Actor).GetProperty("Owner", Flags).SetValue(target, neutral);
+			((INotifyProximityOwnerChanged)trait).OnProximityOwnerChanged(target, source.Owner, neutral);
+			Assert.That(target.TokenValid(token), Is.False);
+			Assert.That(Tokens(trait), Is.Empty);
+		}
+
+		[TestCase(false)]
+		[TestCase(true)]
+		public void PreScanGrantIsRevokedWhenTargetLeavesOrTheTriggerIsRemoved(bool removeTrigger)
+		{
+			var (trait, source, target, map) = GrantFixture();
+			trait.UnitProducedByOther(source, source, target, null, null);
+			var token = Tokens(trait)[target];
+			Assert.That(target.TokenValid(token), Is.True);
+
+			// The production notification ran before the first scan indexed the target.
+			SetField(target, "<OccupiesSpace>k__BackingField", new Occupancy(new WPos(4096, 0, 0)));
+			if (removeTrigger)
+				((INotifyRemovedFromWorld)trait).RemovedFromWorld(source);
+			else
+				((ITick)map).Tick(null);
+
+			Assert.That(target.TokenValid(token), Is.False);
+			Assert.That(Tokens(trait), Is.Empty);
 		}
 
 		[Test]

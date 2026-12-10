@@ -123,6 +123,8 @@ namespace OpenRA.Mods.Common.Traits
 			readonly Action<Actor> onActorExited;
 			readonly HashSet<Actor> oldActors = [];
 			readonly HashSet<Actor> currentActors = [];
+			HashSet<Actor> earlyEntries;
+			HashSet<Actor> earlyEntriesInScan;
 
 			WPos position;
 			WDist range;
@@ -150,9 +152,17 @@ namespace OpenRA.Mods.Common.Traits
 				Dirty = true;
 			}
 
+			// A trait handled entry before the scan. Count it as prior membership so a
+			// target that already left (or was loaded into cargo) still emits an exit.
+			public void RecordEarlyEntry(Actor actor)
+			{
+				earlyEntries ??= [];
+				earlyEntries.Add(actor);
+			}
+
 			public void Tick(ActorMap am)
 			{
-				if (Removed || !Dirty)
+				if (Removed || (!Dirty && earlyEntries?.Count is not > 0))
 					return;
 
 				// Clear the work we are about to handle, leaving callback invalidations pending.
@@ -161,6 +171,11 @@ namespace OpenRA.Mods.Common.Traits
 				// PERF: Reuse collection to avoid allocations.
 				oldActors.Clear();
 				oldActors.UnionWith(currentActors);
+				if (earlyEntries?.Count > 0)
+				{
+					(earlyEntriesInScan, earlyEntries) = (earlyEntries, earlyEntriesInScan);
+					oldActors.UnionWith(earlyEntriesInScan);
+				}
 
 				// PERF: Fill directly via a non-allocating inlined scan (no ActorsInBox iterator + no
 				// Where closure) - this is a hot path re-run for every dirtied trigger each tick.
@@ -183,11 +198,16 @@ namespace OpenRA.Mods.Common.Traits
 					foreach (var a in oldActors)
 					{
 						if (!currentActors.Contains(a))
+						{
+							earlyEntriesInScan?.Remove(a);
 							onActorExited(a);
+						}
 
 						if (Removed)
 							return;
 					}
+
+				earlyEntriesInScan?.Clear();
 			}
 
 			// Called exactly once, by ActorMap, when the trigger leaves the id tables and its bins.
@@ -201,6 +221,18 @@ namespace OpenRA.Mods.Common.Traits
 					foreach (var a in currentActors)
 						onActorExited(a);
 
+				if (onActorExited != null && earlyEntriesInScan != null)
+					foreach (var a in earlyEntriesInScan)
+						if (!currentActors.Contains(a))
+							onActorExited(a);
+
+				if (onActorExited != null && earlyEntries != null)
+					foreach (var a in earlyEntries)
+						if (!currentActors.Contains(a) && earlyEntriesInScan?.Contains(a) != true)
+							onActorExited(a);
+
+				earlyEntriesInScan?.Clear();
+				earlyEntries?.Clear();
 				oldActors.Clear();
 				currentActors.Clear();
 			}
@@ -679,6 +711,15 @@ namespace OpenRA.Mods.Common.Traits
 				bin.ProximityTriggers.Remove(t);
 
 			t.Dispose();
+		}
+
+		internal bool RecordEarlyProximityEntry(int id, Actor actor)
+		{
+			if (!proximityTriggers.TryGetValue(id, out var trigger))
+				return false;
+
+			trigger.RecordEarlyEntry(actor);
+			return true;
 		}
 
 		public void UpdateProximityTrigger(int id, WPos newPos, WDist newRange, WDist newVRange)

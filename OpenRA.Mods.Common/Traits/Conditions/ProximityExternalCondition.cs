@@ -191,11 +191,23 @@ namespace OpenRA.Mods.Common.Traits
 			=> triggerRegistered && actor.OccupiesSpace != null && ActorMap.IsWithinProximity(
 				self.World.Map, cachedPosition, actor.CenterPosition, cachedRange.LengthSquared, cachedVRange.LengthSquared);
 
+		void EnterBeforeScan(Actor actor)
+		{
+			if (tokens.ContainsKey(actor))
+				return;
+
+			var trigger = proximityTrigger;
+			ActorEntered(actor);
+			if (tokens.ContainsKey(actor) && self.World.ActorMap is ActorMap actorMap
+				&& !actorMap.RecordEarlyProximityEntry(trigger, actor))
+				ActorExited(actor);
+		}
+
 		public void UnitProducedByOther(Actor self, Actor producer, Actor produced, string productionType, TypeDictionary init)
 		{
 			// A newly produced actor may not have reached the trigger scan yet.
 			if (!IsTraitDisabled && produced.IsInWorld && IsWithinTrigger(produced))
-				ActorEntered(produced);
+				EnterBeforeScan(produced);
 		}
 
 		void ActorExited(Actor a)
@@ -223,7 +235,7 @@ namespace OpenRA.Mods.Common.Traits
 
 			// ChangeOwnerSync temporarily removes the target from the world before notifying us.
 			if (!IsTraitDisabled && IsWithinTrigger(actor))
-				ActorEntered(actor);
+				EnterBeforeScan(actor);
 		}
 	}
 }
