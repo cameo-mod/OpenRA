@@ -20,7 +20,7 @@ namespace OpenRA.Test
 	// Util.ApplyPercentageModifiers(Info.Range.Length, modifiers) for every modifier list, including the ones that
 	// leave a fraction (the decimal product is truncated once, at the end).
 	[TestFixture]
-	sealed class DetectCloakedRangeTest
+	public sealed class DetectCloakedRangeTest
 	{
 		const BindingFlags Fields = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
 

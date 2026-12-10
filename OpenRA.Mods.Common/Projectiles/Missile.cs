@@ -499,7 +499,7 @@ namespace OpenRA.Mods.Common.Projectiles
 		// every missile every guidance update. The jammers are visited in the same ActorID order and the loop stops at
 		// the first one that jams, so JammedBy draws SharedRandom exactly as often and in the same order as before:
 		// only a jammer in range whose relationship matches draws, and nothing after the first success does.
-		bool IsJammed()
+		bool IsJammed(World world)
 		{
 			foreach (var tp in world.ActorsWithTrait<JamsMissiles>())
 				if (JammedBy(tp))
@@ -855,7 +855,7 @@ namespace OpenRA.Mods.Common.Projectiles
 				targetPassedBy = true;
 
 			// Check whether the homing mechanism is jammed
-			var jammed = info.Jammable && IsJammed();
+			var jammed = info.Jammable && IsJammed(world);
 			if (jammed)
 			{
 				desiredHFacing = hFacing + world.SharedRandom.Next(-info.JammedDiversionRange, info.JammedDiversionRange + 1);
