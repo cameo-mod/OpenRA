@@ -175,18 +175,18 @@ namespace OpenRA.Mods.Common.Traits
 			if (source == null)
 				return false;
 
-			if (permanentTokens.TryGetValue(source, out var permanentTokensForSource))
+			if (permanentTokens.TryGetValue(source, out var permanentTokensForSource) && permanentTokensForSource.Remove(token))
 			{
-				if (!permanentTokensForSource.Remove(token))
-					return false;
+				if (permanentTokensForSource.Count == 0)
+					permanentTokens.Remove(source);
 			}
 			else
 			{
-				var index = timedTokens.FindIndex(p => p.Token == token);
-				if (index >= 0 && timedTokens[index].Source == source)
-					timedTokens.RemoveAt(index);
-				else
+				var index = timedTokens.FindIndex(p => p.Token == token && p.Source == source);
+				if (index < 0)
 					return false;
+
+				timedTokens.RemoveAt(index);
 			}
 
 			if (self.TokenValid(token))
