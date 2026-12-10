@@ -45,9 +45,14 @@ namespace OpenRA.Mods.Common.Traits
 				if (IsTraitDisabled)
 					return WDist.Zero;
 
-				var detectCloakedModifier = rangeModifiers.Select(x => x.GetDetectCloakedModifier());
-				var range = Util.ApplyPercentageModifiers(Info.Range.Length, detectCloakedModifier);
-				return new WDist(range);
+				// CLOAK-DETECT-01: the same decimal arithmetic, in the same modifier order, as
+				// Util.ApplyPercentageModifiers(Info.Range.Length, modifiers), without the LINQ iterator and closure
+				// this getter allocated on every call (it runs once per candidate detector in Cloak.IsVisible).
+				var range = (decimal)Info.Range.Length;
+				foreach (var modifier in rangeModifiers)
+					range *= modifier.GetDetectCloakedModifier() / 100m;
+
+				return new WDist((int)range);
 			}
 		}
 	}

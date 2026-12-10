@@ -351,9 +351,25 @@ namespace OpenRA.Mods.Common.Traits
 			if (Info.CanBeForcedUncloak && forceUncloakManager != null && forceUncloakManager.ForcedUncloak && !forceUncloakManager.IsTraitDisabled)
 				return true;
 
-			return self.World.ActorsWithTrait<DetectCloaked>().Any(a => a.Actor.IsInWorld
-				&& a.Actor.Owner.IsAlliedWith(viewer) && Info.DetectionTypes.Overlaps(a.Trait.Info.DetectionTypes)
-				&& (self.CenterPosition - a.Actor.CenterPosition).LengthSquared <= a.Trait.Range.LengthSquared);
+			// CLOAK-DETECT-01: the same predicate as the former Any(lambda), term for term (in world, allied with the
+			// viewer, a shared detection type, within the detector's live Range), now without the closure, the
+			// delegate calls and the per-detector Range allocation. Every term is pure, so evaluating the cheap
+			// static test (detection types) first and the Range last changes no result.
+			var pos = self.CenterPosition;
+			var types = Info.DetectionTypes;
+			foreach (var a in self.World.ActorsWithTrait<DetectCloaked>())
+			{
+				if (!types.Overlaps(a.Trait.Info.DetectionTypes))
+					continue;
+
+				if (!a.Actor.IsInWorld || !a.Actor.Owner.IsAlliedWith(viewer))
+					continue;
+
+				if ((pos - a.Actor.CenterPosition).LengthSquared <= a.Trait.Range.LengthSquared)
+					return true;
+			}
+
+			return false;
 		}
 
 		// Render-only equivalent of IsVisible. The sim-critical IsVisible above is left untouched (determinism);
