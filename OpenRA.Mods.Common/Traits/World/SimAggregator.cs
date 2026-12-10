@@ -12,6 +12,7 @@
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using OpenRA.Graphics;
 using OpenRA.Support;
 using OpenRA.Traits;
 
