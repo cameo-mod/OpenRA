@@ -157,9 +157,7 @@ namespace OpenRA.Mods.Common.Traits
 					foreach (var t in self.TraitsImplementing<INotifyProduction>())
 						t.UnitProduced(self, newUnit, exit);
 
-				var notifyOthers = self.World.ActorsWithTrait<INotifyOtherProduction>();
-				foreach (var notify in notifyOthers)
-					notify.Trait.UnitProducedByOther(notify.Actor, self, newUnit, productionType, td);
+				Production.NotifyOtherProduction(self, newUnit, productionType, td);
 			});
 		}
 	}

@@ -51,6 +51,8 @@ namespace OpenRA.Support
 
 		/// <summary>A chain label SimAgg does not know.</summary>
 		Other,
+		/// <summary>One UnitProducedByOther callback, keyed by its listener type.</summary>
+		ProductionListener,
 	}
 
 	/// <summary>
@@ -74,7 +76,7 @@ namespace OpenRA.Support
 	public static class SimAgg
 	{
 		const int Capacity = 2048;
-		const int PassCount = (int)SimPass.Other + 1;
+		const int PassCount = (int)SimPass.ProductionListener + 1;
 		const int MaxDepth = 64;
 		const int SlowRecords = 16;
 
@@ -94,6 +96,8 @@ namespace OpenRA.Support
 		static int depth;
 		static long chainChild;
 		static int chainDepth;
+
+		static Dictionary<string, (long DirtyGrids, long GridTicks, long DomainTicks, long DomainCalls)> pathRebuilds;
 
 		struct SlowCall
 		{
@@ -152,6 +156,7 @@ namespace OpenRA.Support
 				Array.Clear(calls);
 			}
 
+			pathRebuilds?.Clear();
 			Array.Clear(SlowTable);
 			slowCount = 0;
 			slowMinTicks = 0;
@@ -222,6 +227,30 @@ namespace OpenRA.Support
 		public static Type OwnerOf(Delegate action)
 		{
 			return action.Target?.GetType() ?? action.Method.DeclaringType;
+		}
+
+		public static long BeginPathRebuild() => enabled ? Stopwatch.GetTimestamp() : 0;
+
+		public static void EndPathRebuild(long start, string caller, int dirtyGrids)
+		{
+			if (start == 0)
+				return;
+
+			var elapsed = Stopwatch.GetTimestamp() - start;
+			pathRebuilds ??= new(StringComparer.Ordinal);
+			var totals = pathRebuilds.GetValueOrDefault(caller);
+			if (dirtyGrids > 0)
+			{
+				totals.DirtyGrids += dirtyGrids;
+				totals.GridTicks += elapsed;
+			}
+			else
+			{
+				totals.DomainTicks += elapsed;
+				totals.DomainCalls++;
+			}
+
+			pathRebuilds[caller] = totals;
 		}
 
 		// ---- the simulation step -----------------------------------------------------------------------
@@ -367,7 +396,7 @@ namespace OpenRA.Support
 		static bool RunsInsideWorldTick(SimPass pass)
 		{
 			return pass == SimPass.Activity || pass == SimPass.Trait || pass == SimPass.Effect
-				|| pass == SimPass.BotModule || pass == SimPass.FrameEnd;
+				|| pass == SimPass.BotModule || pass == SimPass.FrameEnd || pass == SimPass.ProductionListener;
 		}
 
 		static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
@@ -463,6 +492,23 @@ namespace OpenRA.Support
 					+ " incl_ms=" + F(Ms(inclusive[i])) + " excl_ms=" + F(Ms(exclusive[i]))
 					+ " max_ms=" + F(Ms(maxTicks[i]))
 					+ " mean_us=" + F(Ms(inclusive[i]) * 1000.0 / calls[i]));
+			}
+
+			if (pathRebuilds != null)
+				foreach (var (caller, totals) in pathRebuilds)
+					lines.Add("path_rebuild caller=" + caller
+						+ " dirty_grids=" + totals.DirtyGrids.ToString(CultureInfo.InvariantCulture)
+						+ " grid_rebuild_ms=" + F(Ms(totals.GridTicks))
+						+ " domain_rebuilds=" + totals.DomainCalls.ToString(CultureInfo.InvariantCulture)
+						+ " domain_rebuild_ms=" + F(Ms(totals.DomainTicks)));
+
+			for (var slot = 0; slot < slotCount; slot++)
+			{
+				var i = slot * PassCount + (int)SimPass.ProductionListener;
+				if (calls[i] > 0)
+					lines.Add("production_listener type=" + TypeName(slot)
+						+ " calls=" + calls[i].ToString(CultureInfo.InvariantCulture)
+						+ " total_ms=" + F(Ms(inclusive[i])) + " max_ms=" + F(Ms(maxTicks[i])));
 			}
 
 			var slow = new List<SlowCall>(SlowTable.AsSpan(0, slowCount).ToArray());

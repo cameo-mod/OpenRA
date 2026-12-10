@@ -14,6 +14,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
 using OpenRA.Primitives;
+using OpenRA.Support;
 using OpenRA.Traits;
 
 namespace OpenRA.Mods.Common.Traits
@@ -42,6 +43,31 @@ namespace OpenRA.Mods.Common.Traits
 
 	public class Production : PausableConditionalTrait<ProductionInfo>, INotifyOwnerChanged
 	{
+		public static void NotifyOtherProduction(Actor producer, Actor produced, string productionType, TypeDictionary init)
+		{
+			var listeners = producer.World.ActorsWithTrait<INotifyOtherProduction>();
+			if (!SimAgg.Enabled)
+			{
+				foreach (var listener in listeners)
+					listener.Trait.UnitProducedByOther(listener.Actor, producer, produced, productionType, init);
+
+				return;
+			}
+
+			foreach (var listener in listeners)
+			{
+				var start = SimAgg.Begin();
+				try
+				{
+					listener.Trait.UnitProducedByOther(listener.Actor, producer, produced, productionType, init);
+				}
+				finally
+				{
+					SimAgg.End(start, SimPass.ProductionListener, listener.Trait);
+				}
+			}
+		}
+
 		RallyPoint rp;
 
 		public string Faction { get; private set; }
@@ -106,9 +132,7 @@ namespace OpenRA.Mods.Common.Traits
 					foreach (var t in self.TraitsImplementing<INotifyProduction>())
 						t.UnitProduced(self, newUnit, exit);
 
-				var notifyOthers = self.World.ActorsWithTrait<INotifyOtherProduction>();
-				foreach (var notify in notifyOthers)
-					notify.Trait.UnitProducedByOther(notify.Actor, self, newUnit, productionType, td);
+				Production.NotifyOtherProduction(self, newUnit, productionType, td);
 			});
 		}
 
@@ -168,9 +192,7 @@ namespace OpenRA.Mods.Common.Traits
 					foreach (var t in self.TraitsImplementing<INotifyProduction>())
 						t.UnitProduced(self, newUnit, transport.Location);
 
-				var notifyOthers = self.World.ActorsWithTrait<INotifyOtherProduction>();
-				foreach (var notify in notifyOthers)
-					notify.Trait.UnitProducedByOther(notify.Actor, self, newUnit, productionType, td);
+				Production.NotifyOtherProduction(self, newUnit, productionType, td);
 			});
 
 			return true;

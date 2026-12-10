@@ -13,7 +13,9 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using OpenRA.Mods.Common.Traits;
+using OpenRA.Support;
 using OpenRA.Traits;
 
 namespace OpenRA.Mods.Common.Pathfinder
@@ -987,10 +989,13 @@ namespace OpenRA.Mods.Common.Pathfinder
 		/// The abstract graph can become out of date when reachability costs for terrain change.
 		/// When this occurs, we must rebuild any affected parts of the abstract graph so it remains correct.
 		/// </summary>
-		void RebuildDirtyGrids()
+		void RebuildDirtyGrids([CallerMemberName] string caller = null)
 		{
-			if (dirtyGridIndexes.Count == 0)
+			var dirtyGrids = dirtyGridIndexes.Count;
+			if (dirtyGrids == 0)
 				return;
+
+			var start = SimAgg.BeginPathRebuild();
 
 			// An empty domain indicates it is out of date and will require rebuilding when next accessed.
 			abstractDomains.Clear();
@@ -1005,6 +1010,7 @@ namespace OpenRA.Mods.Common.Pathfinder
 			}
 
 			dirtyGridIndexes.Clear();
+			SimAgg.EndPathRebuild(start, caller, dirtyGrids);
 		}
 
 		/// <summary>
@@ -1053,14 +1059,16 @@ namespace OpenRA.Mods.Common.Pathfinder
 		/// The abstract domains can become out of date when the abstract graph changes.
 		/// When this occurs, we must rebuild the domain cache.
 		/// </summary>
-		void RebuildDomains()
+		void RebuildDomains([CallerMemberName] string caller = null)
 		{
 			// First, rebuild the abstract graph if it is out of date.
-			RebuildDirtyGrids();
+			RebuildDirtyGrids(caller);
 
 			// Check if our domain cache is empty, if so this indicates it is out-of-date and needs rebuilding.
 			if (abstractDomains.Count != 0)
 				return;
+
+			var start = SimAgg.BeginPathRebuild();
 
 			List<GraphConnection> AbstractEdge(CPos abstractCell)
 			{
@@ -1089,6 +1097,8 @@ namespace OpenRA.Mods.Common.Pathfinder
 				abstractCells.ExceptWith(searched);
 				domain++;
 			}
+
+			SimAgg.EndPathRebuild(start, caller, 0);
 		}
 
 		/// <summary>
