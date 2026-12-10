@@ -690,15 +690,110 @@ namespace OpenRA.Mods.Common.Traits
 		bool VetoesPlacement(Player player, CPos topLeft, ActorInfo building);
 	}
 
+	/// <summary>What a site provider says about one MCV for this scan (the typed plan contract).</summary>
+	public enum BotMcvPlanKind
+	{
+		/// <summary>No opinion: the manager's own choice, exactly as without a provider. This is <c>default(BotMcvPlan)</c>.</summary>
+		NoOpinion,
+
+		/// <summary>Not now, ask again at the next scan. The manager does nothing and records nothing.</summary>
+		Deferred,
+
+		/// <summary>Move this idle MCV out of reach to <see cref="BotMcvPlan.Cell"/> (not acted on by the manager yet).</summary>
+		Retreat,
+
+		/// <summary>Go to this field: <see cref="BotMcvPlan.Cell"/> is the field centre the manager searches around.</summary>
+		FieldSite,
+
+		/// <summary>Found the base on exactly <see cref="BotMcvPlan.Cell"/> (not acted on by the manager yet).</summary>
+		DeployHere,
+
+		/// <summary>There is no legal site within the provider's limits. Never "ask the native search": the manager does nothing.</summary>
+		NoLegalSite,
+	}
+
+	/// <summary>What happened to a plan, reported back to the provider that gave it (<see cref="IBotMcvExpansionSiteProvider.McvPlanReceipt"/>).</summary>
+	public enum BotMcvPlanOutcome
+	{
+		/// <summary>The manager queued the orders for the plan.</summary>
+		Ordered,
+
+		/// <summary>The manager refused the plan (see <see cref="BotMcvPlanRejection"/>); no order was queued and nothing else happened.</summary>
+		Rejected,
+
+		/// <summary>The MCV transformed; the receipt's yard is the new building.</summary>
+		Deployed,
+
+		/// <summary>The MCV is gone without a living replacement, or changed owner.</summary>
+		Lost,
+
+		/// <summary>The MCV is idle again while the plan was still open, so the manager closed the old plan before asking again.</summary>
+		Abandoned,
+	}
+
+	/// <summary>Why the manager refused a plan.</summary>
+	public enum BotMcvPlanRejection
+	{
+		None,
+		NotMobile,
+		OffMap,
+		IllegalCell,
+		Unreachable,
+
+		/// <summary>The kind cannot apply to this actor (for example <see cref="BotMcvPlanKind.DeployHere"/> for a construction yard).</summary>
+		WrongKindForActor,
+
+		/// <summary>This engine build does not act on that kind.</summary>
+		Unsupported,
+	}
+
+	/// <summary>One provider answer for one MCV. <c>default</c> is <see cref="BotMcvPlanKind.NoOpinion"/>.</summary>
+	public readonly struct BotMcvPlan
+	{
+		/// <summary>What the provider says.</summary>
+		public readonly BotMcvPlanKind Kind;
+
+		/// <summary>The field centre, deploy cell or destination named by the kind; null for the kinds without a cell.</summary>
+		public readonly CPos? Cell;
+
+		/// <summary>The provider's own id (a handout serial). The manager echoes it in receipts and never reads it.</summary>
+		public readonly int Token;
+
+		BotMcvPlan(BotMcvPlanKind kind, CPos? cell, int token)
+		{
+			Kind = kind;
+			Cell = cell;
+			Token = token;
+		}
+
+		public static BotMcvPlan NoOpinion => default;
+		public static BotMcvPlan Deferred(int token = 0) => new(BotMcvPlanKind.Deferred, null, token);
+		public static BotMcvPlan NoLegalSite(int token = 0) => new(BotMcvPlanKind.NoLegalSite, null, token);
+		public static BotMcvPlan FieldSite(CPos fieldCentre, int token = 0) => new(BotMcvPlanKind.FieldSite, fieldCentre, token);
+		public static BotMcvPlan DeployHere(CPos cell, int token = 0) => new(BotMcvPlanKind.DeployHere, cell, token);
+		public static BotMcvPlan Retreat(CPos destination, int token = 0) => new(BotMcvPlanKind.Retreat, destination, token);
+	}
+
 	/// <summary>
 	/// Where an MCV should found its next base, from a module that scores resource fields (Cameo's expansion
-	/// planner). McvExpansionManagerBotModule deploys toward the first non-null site; null keeps its own choice.
+	/// planner). McvExpansionManagerBotModule asks the providers first, in trait order; the first answer whose kind is
+	/// not NoOpinion wins (a provider of the old shape answers FieldSite for a non-null site and NoOpinion for null).
 	/// It decides where, never when: expansion triggers stay the MCV module's own.
 	/// </summary>
 	[RequireExplicitImplementation]
 	public interface IBotMcvExpansionSiteProvider
 	{
 		CPos? McvExpansionSite(Actor mcv);
+
+		/// <summary>The typed answer. The default adapts <see cref="McvExpansionSite"/>, so an implementer of the old shape behaves as before.</summary>
+		BotMcvPlan McvExpansionPlan(Actor mcv)
+		{
+			var site = McvExpansionSite(mcv);
+			return site.HasValue ? BotMcvPlan.FieldSite(site.Value) : default;
+		}
+
+		/// <summary>What happened to a plan this provider gave. <paramref name="yard"/> is the new building for <see cref="BotMcvPlanOutcome.Deployed"/>, else null.</summary>
+		void McvPlanReceipt(Actor mcv, in BotMcvPlan plan, BotMcvPlanOutcome outcome, BotMcvPlanRejection rejection, Actor yard) { }
 	}
 
 	[RequireExplicitImplementation]

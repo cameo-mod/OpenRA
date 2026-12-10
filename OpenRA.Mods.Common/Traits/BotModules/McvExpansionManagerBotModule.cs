@@ -159,6 +159,9 @@ namespace OpenRA.Mods.Common.Traits
 		readonly Dictionary<Actor, CPos?> activeMCVs = [];
 		readonly Dictionary<Actor, int> conyardRelocationTimeouts = [];
 
+		// Plans a provider gave for orders this module queued, until the MCV transforms, is lost or goes idle again.
+		readonly Dictionary<Actor, (int Provider, BotMcvPlan Plan)> issuedPlans = [];
+
 		PathFinder pathfinder;
 		ResourceMapBotModule resourceMapModule;
 		PlayerResources playerResources;
@@ -653,6 +656,8 @@ namespace OpenRA.Mods.Common.Traits
 
 		void CleanActiveMcvs()
 		{
+			SettleIssuedPlans();
+
 			foreach (var amcv in activeMCVs.Keys.ToList())
 			{
 				if (!amcv.IsDead && amcv.IsInWorld)
@@ -864,8 +869,19 @@ namespace OpenRA.Mods.Common.Traits
 			if (redeployInfo == null || buildingInfo == null)
 				return false;
 
+			// Providers are asked before the manager's own search. A yard takes no plan of its own: Deferred and NoLegalSite
+			// (and any kind it cannot take) answer false before any search, bookkeeping, request or order; the callers' false
+			// handling (retry at the next interval, or the bounded relocation attempts) is the way out.
+			var yardPlan = AskSiteProviders(conyard, out var yardProvider);
+			var yardEffects = McvPlanRouter.Route(yardPlan.Kind, true);
+			if (!yardEffects.RunsLegacyPath)
+			{
+				RejectPlan(conyard, yardPlan, yardProvider, yardEffects.Rejection);
+				return false;
+			}
+
 			var (deployLocation, resourceLocation, checkLocation, attraction) =
-				ChooseMcvDeployLocation(conyard, conyard.Info, buildingInfo, redeployInfo.Offset, fallback);
+				ChooseMcvDeployLocation(conyard, conyard.Info, buildingInfo, redeployInfo.Offset, fallback, yardPlan);
 			if (!deployLocation.HasValue || attraction <= 0)
 				return false;
 
@@ -915,7 +931,18 @@ namespace OpenRA.Mods.Common.Traits
 				if (!mcv.Info.HasTraitInfo<IMoveInfo>())
 					return;
 
-				var (deployLocation, resLoc, checkloc, _) = ChooseMcvDeployLocation(mcv, actorInfo, bi, transformsInfo.Offset, allowfallback);
+				// An MCV that is idle again with a plan still open did not finish it: close that plan before asking again.
+				CloseOpenPlan(mcv, BotMcvPlanOutcome.Abandoned);
+
+				var plan = AskSiteProviders(mcv, out var provider);
+				var effects = McvPlanRouter.Route(plan.Kind, false);
+				if (!effects.RunsLegacyPath)
+				{
+					RejectPlan(mcv, plan, provider, effects.Rejection);
+					return;
+				}
+
+				var (deployLocation, resLoc, checkloc, _) = ChooseMcvDeployLocation(mcv, actorInfo, bi, transformsInfo.Offset, allowfallback, plan);
 				allowfallback = true;
 				desiredLocation = deployLocation;
 				if (desiredLocation == null)
@@ -929,6 +956,11 @@ namespace OpenRA.Mods.Common.Traits
 				}
 
 				bot.QueueOrder(new Order("Move", mcv, Target.FromCell(world, desiredLocation.Value), true));
+				if (effects.RecordsPlan)
+				{
+					issuedPlans[mcv] = (provider, plan);
+					SendReceipt(provider, mcv, plan, BotMcvPlanOutcome.Ordered, BotMcvPlanRejection.None, null);
+				}
 			}
 			else
 			{
@@ -959,25 +991,19 @@ namespace OpenRA.Mods.Common.Traits
 			ActorInfo transformIntoInfo,
 			BuildingInfo transformIntoBuildingInfo,
 			CVec offset,
-			bool allowfallback)
+			bool allowfallback,
+			BotMcvPlan plan)
 		{
 			var mobile = mcv.TraitOrDefault<Mobile>();
 
 			var (expandCenter, attraction, checkspot) = GetExpansionCenter(mcv, mobile, allowfallback);
 
 			// A site provider (Cameo's expansion planner) chooses where the MCV goes; this module still decides when.
-			if (siteProviders != null)
+			// The providers were asked by the caller; a FieldSite plan names the field the search runs around.
+			if (plan.Kind == BotMcvPlanKind.FieldSite)
 			{
-				foreach (var provider in siteProviders)
-				{
-					var site = provider.McvExpansionSite(mcv);
-					if (site == null)
-						continue;
-
-					expandCenter = site;
-					attraction = Math.Max(attraction, 1);
-					break;
-				}
+				expandCenter = plan.Cell;
+				attraction = Math.Max(attraction, 1);
 			}
 
 			// Find the deployable cell
@@ -1067,6 +1093,76 @@ namespace OpenRA.Mods.Common.Traits
 				return (bc, expandCenter, checkspot, attraction);
 
 			return (bc, null, checkspot, attraction);
+		}
+
+		// Providers in trait order; the first answer that is not NoOpinion wins and later providers are not asked.
+		BotMcvPlan AskSiteProviders(Actor mcv, out int provider)
+		{
+			provider = -1;
+			if (siteProviders == null || siteProviders.Length == 0)
+				return default;
+
+			return McvPlanRouter.Resolve(siteProviders.Length, i => siteProviders[i].McvExpansionPlan(mcv), out provider);
+		}
+
+		void SendReceipt(int provider, Actor mcv, in BotMcvPlan plan, BotMcvPlanOutcome outcome, BotMcvPlanRejection rejection, Actor yard)
+		{
+			if (siteProviders != null && provider >= 0 && provider < siteProviders.Length)
+				siteProviders[provider].McvPlanReceipt(mcv, plan, outcome, rejection, yard);
+		}
+
+		// A plan the manager does not act on: nothing is ordered or recorded. Rejected only when the contract names a reason;
+		// Deferred and NoLegalSite are silent (no receipt, no log).
+		void RejectPlan(Actor mcv, in BotMcvPlan plan, int provider, BotMcvPlanRejection rejection)
+		{
+			if (rejection == BotMcvPlanRejection.None)
+				return;
+
+			Log.Write("debug", $"AI ({player.ClientIndex}): MCV plan rejected actor={mcv.ActorID} kind={plan.Kind} cell={plan.Cell} reason={rejection}");
+			SendReceipt(provider, mcv, plan, BotMcvPlanOutcome.Rejected, rejection, null);
+		}
+
+		void CloseOpenPlan(Actor mcv, BotMcvPlanOutcome outcome)
+		{
+			if (issuedPlans.Remove(mcv, out var open))
+				SendReceipt(open.Provider, mcv, open.Plan, outcome, BotMcvPlanRejection.None, null);
+		}
+
+		// Same cadence as CleanActiveMcvs: no clock of its own, nothing when no plan is open.
+		void SettleIssuedPlans()
+		{
+			if (issuedPlans.Count == 0)
+				return;
+
+			foreach (var mcv in issuedPlans.Keys.ToList())
+			{
+				var replacement = mcv.ReplacedByActor;
+				var replacementAlive = replacement != null && !replacement.IsDead && replacement.IsInWorld;
+				var settlement = McvPlanRouter.Settle(new McvPlanSubject(
+					mcv.IsDead,
+					mcv.IsInWorld,
+					mcv.Owner == player,
+					replacementAlive,
+					replacementAlive && Info.McvTypes.Contains(replacement.Info.Name)));
+
+				if (settlement == McvPlanSettlement.Open)
+					continue;
+
+				var open = issuedPlans[mcv];
+				issuedPlans.Remove(mcv);
+				switch (settlement)
+				{
+					case McvPlanSettlement.Rekeyed:
+						issuedPlans[replacement] = open;
+						break;
+					case McvPlanSettlement.Deployed:
+						SendReceipt(open.Provider, mcv, open.Plan, BotMcvPlanOutcome.Deployed, BotMcvPlanRejection.None, replacement);
+						break;
+					default:
+						SendReceipt(open.Provider, mcv, open.Plan, BotMcvPlanOutcome.Lost, BotMcvPlanRejection.None, null);
+						break;
+				}
+			}
 		}
 
 		void IBotRespondToAttack.RespondToAttack(IBot bot, Actor self, AttackInfo e)

@@ -403,7 +403,7 @@ namespace OpenRA.Test
 
 			var deployMcv = source.IndexOf("void DeployMcv(IBot bot, Actor mcv, bool move)", StringComparison.Ordinal);
 			Assert.That(deployMcv, Is.GreaterThan(0));
-			var inPlace = Regex.Match(source.Substring(deployMcv, 2500), @"\belse\s*\{(?<body>[^{}]*)\}");
+			var inPlace = Regex.Match(source.Substring(deployMcv, 4000), @"\belse\s*\{(?<body>[^{}]*)\}");
 			Assert.That(inPlace.Success, Is.True);
 			Assert.That(inPlace.Groups["body"].Value, Does.Contain("CanDeployAt(mcv.Location + transformsInfo.Offset"));
 			Assert.That(inPlace.Groups["body"].Value, Does.Not.Contain("resourceMapModule"));
