@@ -42,7 +42,39 @@ namespace OpenRA.Mods.Common.Traits
 		[Desc("The size (in cells) of half of the side length of the indice (in square).")]
 		public readonly int ResourceMapStrideRadius = 12;
 
+		[Desc("A region not refreshed for more than this many full cycles (regions x refresh interval) reads as Partial instead of Ready.")]
+		public readonly int RegionStaleCycles = 2;
+
 		public override object Create(ActorInitializer init) { return new ResourceMapBotModule(init.Self, this); }
+
+		public override void RulesetLoaded(Ruleset rules, ActorInfo ai)
+		{
+			base.RulesetLoaded(rules, ai);
+
+			// Each of these used to fail late: a zero stride divides by zero when the grid is built at the first tick,
+			// a zero interval refreshes a region every tick, and a zero stale window makes every region Partial at once.
+			if (ResourceMapStrideRadius <= 0)
+				throw new YamlException("ResourceMapStrideRadius must be greater than zero.");
+
+			if (UpdateResourceMapInverval <= 0)
+				throw new YamlException("UpdateResourceMapInverval must be greater than zero.");
+
+			if (RegionStaleCycles <= 0)
+				throw new YamlException("RegionStaleCycles must be greater than zero.");
+		}
+	}
+
+	/// <summary>How much a reader may trust the content of a region. Ordered weakest first, so the weakest of a set is the minimum.</summary>
+	public enum RegionKnowledge
+	{
+		/// <summary>Never refreshed, or there is no region grid. The counts are 0 because nothing was read, not because nothing is there.</summary>
+		NotReady,
+
+		/// <summary>Refreshed, but not within the stale window.</summary>
+		Partial,
+
+		/// <summary>Refreshed within the stale window.</summary>
+		Ready,
 	}
 
 	public class ResourceIndice
@@ -60,11 +92,43 @@ namespace OpenRA.Mods.Common.Traits
 		public int FriendlyBaseCount;
 		public int FriendlyUnitCount;
 
+		/// <summary>The world tick of the last refresh of this region. -1 = never refreshed.</summary>
+		public int LastRefreshTick = -1;
+
+		/// <summary>Kept up to date by the module after each refresh. Not Ready until the region has been refreshed once.</summary>
+		public RegionKnowledge Knowledge;
+
 		public ResourceIndice(int2 indiceIndex, CPos indiceCenter)
 		{
 			IndiceIndex = indiceIndex;
 			IndiceCenter = indiceCenter;
 			ResourceCreatorLocs = [];
+		}
+
+		/// <summary>True when the last refresh found at least one valuable resource cell.</summary>
+		public bool HasResourceCells => ResourceCellsCount > 0;
+
+		/// <summary>
+		/// A real cell a reader may path to or rank around: the resource centre when the region has resource cells, else the first
+		/// resource-creator location (the order the refresh produced), else none. A region with neither has NO anchor, so its
+		/// default (0,0) resource centre is never taken for a destination (E-RMAP-B, B1).
+		/// </summary>
+		public bool TryGetAnchor(out CPos anchor)
+		{
+			if (ResourceCellsCount > 0)
+			{
+				anchor = ResourceCellsCenter;
+				return true;
+			}
+
+			if (ResourceCreatorLocs != null && ResourceCreatorLocs.Length > 0)
+			{
+				anchor = ResourceCreatorLocs[0];
+				return true;
+			}
+
+			anchor = default;
+			return false;
 		}
 	}
 
@@ -118,9 +182,15 @@ namespace OpenRA.Mods.Common.Traits
 		int resourceMapIndicesColumnCount;
 		int resourceMapIndicesRowCount;
 
+		// The round-robin position, mirrored from the refresh cursor after every step (the cursor is created lazily, so a module
+		// that never refreshes never allocates one).
 		int updateResourceMapIndex = 0;
 		int updateResourceMapInterval;
 		bool firstTick = true;
+
+		ResourceRefreshCursor refreshCursor;
+		RegionKnowledge knowledge;
+		int generation;
 
 		public ResourceMapBotModule(Actor self, ResourceMapBotModuleInfo info)
 		{
@@ -165,8 +235,15 @@ namespace OpenRA.Mods.Common.Traits
 						xoffset + i % resourceMapIndicesColumnCount * indiceSideLength + (indiceSideLength >> 1),
 						yoffset + i / resourceMapIndicesColumnCount * indiceSideLength + (indiceSideLength >> 1)).ToCPos(map)));
 
+					// A new grid is a new generation: readers that cached something derived from the grid shape re-read it.
+					generation++;
+
+					var refreshed = false;
 					for (var i = 0; i < resourceMapIndices.Length; i++)
-						UpdateResourceMap(i);
+						refreshed |= UpdateResourceMap(i);
+
+					if (refreshed)
+						RefreshKnowledge(world.WorldTick);
 				}
 
 				firstTick = false;
@@ -180,16 +257,30 @@ namespace OpenRA.Mods.Common.Traits
 				// Neither is refreshed and the cursor does not move (no null dereference, no modulo by zero).
 				if (resourceMapIndices != null && resourceMapIndices.Length > 0)
 				{
-					UpdateResourceMap(updateResourceMapIndex);
-					updateResourceMapIndex = (updateResourceMapIndex + 1) % resourceMapIndices.Length;
+					// B-1: with nothing marked this is the old 0, 1, 2, ... order; a marked region is served first, but never twice in a row.
+					var cursor = RefreshCursor();
+					var index = cursor.Next();
+					updateResourceMapIndex = cursor.Cursor;
+
+					if (UpdateResourceMap(index))
+						RefreshKnowledge(world.WorldTick);
 				}
 			}
 		}
 
-		void UpdateResourceMap(int index)
+		ResourceRefreshCursor RefreshCursor()
 		{
-			if (resourceLayer == null || resourceMapIndices == null || resourceMapIndices.Length == 0)
-				return;
+			if (refreshCursor == null || refreshCursor.Length != resourceMapIndices.Length)
+				refreshCursor = new ResourceRefreshCursor(resourceMapIndices.Length, updateResourceMapIndex);
+
+			return refreshCursor;
+		}
+
+		/// <summary>False when nothing was refreshed (no resource layer, no grid, or an index outside the grid).</summary>
+		bool UpdateResourceMap(int index)
+		{
+			if (resourceLayer == null || resourceMapIndices == null || index < 0 || index >= resourceMapIndices.Length)
+				return false;
 
 			var indice = resourceMapIndices[index];
 			var sumCellsX = 0;
@@ -244,6 +335,47 @@ namespace OpenRA.Mods.Common.Traits
 				}).Select(a => a.Location).ToArray();
 
 			Publish(indice, resTilesCount, bestCell, resourceCreatorLocs, census);
+			indice.LastRefreshTick = world.WorldTick;
+			return true;
+		}
+
+		/// <summary>
+		/// What a reader may trust a region for, from its age alone (the census is still the live one until E-RMAP-C):
+		/// never refreshed = NotReady, older than <paramref name="staleCycles"/> full cycles (<paramref name="cycleTicks"/> each) = Partial,
+		/// else Ready. A region exactly at the limit is still Ready.
+		/// </summary>
+		public static RegionKnowledge Classify(int lastRefreshTick, int now, int cycleTicks, int staleCycles)
+		{
+			if (lastRefreshTick < 0)
+				return RegionKnowledge.NotReady;
+
+			return (long)now - lastRefreshTick > (long)cycleTicks * staleCycles ? RegionKnowledge.Partial : RegionKnowledge.Ready;
+		}
+
+		/// <summary>
+		/// Classifies every region at tick <paramref name="now"/>, stores the class on each, and publishes the weakest as the module's
+		/// <see cref="Knowledge"/>. The <see cref="Generation"/> moves when that module class changes. One pass over the regions per
+		/// refresh interval, so the cost does not grow per tick.
+		/// </summary>
+		public void RefreshKnowledge(int now)
+		{
+			if (resourceMapIndices == null || resourceMapIndices.Length == 0)
+				return;
+
+			var cycleTicks = resourceMapIndices.Length * Info.UpdateResourceMapInverval;
+			var weakest = RegionKnowledge.Ready;
+			foreach (var indice in resourceMapIndices)
+			{
+				indice.Knowledge = Classify(indice.LastRefreshTick, now, cycleTicks, Info.RegionStaleCycles);
+				if (indice.Knowledge < weakest)
+					weakest = indice.Knowledge;
+			}
+
+			if (weakest != knowledge)
+			{
+				knowledge = weakest;
+				generation++;
+			}
 		}
 
 		/// <summary>Writes every field of one refresh into the indice in one block (RM1): the six census counts are assigned, never added to.</summary>
@@ -288,6 +420,47 @@ namespace OpenRA.Mods.Common.Traits
 
 		/// <summary>True once the region grid exists. False while there is no resource layer and for a map with no regions.</summary>
 		public bool IsReady => resourceMapIndices != null && resourceMapIndices.Length > 0;
+
+		/// <summary>
+		/// The weakest <see cref="RegionKnowledge"/> over all regions: NotReady while there is no grid, or while any region has never
+		/// been refreshed. Updated once per refresh interval.
+		/// </summary>
+		public RegionKnowledge Knowledge => knowledge;
+
+		/// <summary>
+		/// Moves when the grid is built and whenever <see cref="Knowledge"/> changes. A reader that derived something from the grid shape
+		/// (the manager's distance factor) compares it with the generation it read at, and reads again when it differs.
+		/// </summary>
+		public int Generation => generation;
+
+		/// <summary>
+		/// The divisor that turns a squared cell distance into region units: rows^2 + columns^2 of the region grid, never less than 1.
+		/// A map with no grid gives 1, not 0, so no reader can divide by zero before the grid exists.
+		/// </summary>
+		public int RegionDistanceSquareFactor => Math.Max(1, resourceMapIndicesRowCount * resourceMapIndicesRowCount
+			+ resourceMapIndicesColumnCount * resourceMapIndicesColumnCount);
+
+		/// <summary>Ticks since region <paramref name="index"/> was last refreshed at tick <paramref name="now"/>; <see cref="int.MaxValue"/> when it never was or does not exist.</summary>
+		public int AgeTicks(int index, int now)
+		{
+			var indice = GetIndice(index);
+			if (indice == null || indice.LastRefreshTick < 0)
+				return int.MaxValue;
+
+			return Math.Max(0, now - indice.LastRefreshTick);
+		}
+
+		/// <summary>
+		/// Asks for the region containing <paramref name="cell"/> (the region whose centre is nearest) to be refreshed early, for example
+		/// after a construction yard was placed there. At most every second refresh is taken from these marks (see
+		/// <see cref="ResourceRefreshCursor"/>), so one refresh per interval stays the cost. Ignored while the map is not ready.
+		/// </summary>
+		public void MarkDirty(CPos cell)
+		{
+			var index = ClosestIndex(cell);
+			if (index >= 0)
+				RefreshCursor().MarkDirty(index);
+		}
 
 		/// <summary>
 		/// Writes the flat indices of the in-grid Chebyshev neighbours of region <paramref name="index"/> (row-major grid of
@@ -375,8 +548,14 @@ namespace OpenRA.Mods.Common.Traits
 		/// <summary>The region whose centre is nearest to <paramref name="cpos"/>, or null when the map is not ready (no regions).</summary>
 		public ResourceIndice FindClosestIndiceFromCPos(CPos cpos)
 		{
+			return GetIndice(ClosestIndex(cpos));
+		}
+
+		/// <summary>The index of the region whose centre is nearest to <paramref name="cpos"/>, or -1 when the map is not ready. Shared by the lookup and <see cref="MarkDirty"/>.</summary>
+		int ClosestIndex(CPos cpos)
+		{
 			if (!IsReady)
-				return null;
+				return -1;
 
 			var maxDist = int.MaxValue;
 			var best = 0;
@@ -392,7 +571,7 @@ namespace OpenRA.Mods.Common.Traits
 				}
 			}
 
-			return GetIndice(best);
+			return best;
 		}
 	}
 }

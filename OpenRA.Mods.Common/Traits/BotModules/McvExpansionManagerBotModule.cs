@@ -161,6 +161,7 @@ namespace OpenRA.Mods.Common.Traits
 
 		// Plans a provider gave for orders this module queued, until the MCV transforms, is lost or goes idle again.
 		readonly Dictionary<Actor, (int Provider, BotMcvPlan Plan)> issuedPlans = [];
+		readonly McvRejectionLogGate<Actor> rejectionLog = new();
 
 		PathFinder pathfinder;
 		ResourceMapBotModule resourceMapModule;
@@ -188,7 +189,9 @@ namespace OpenRA.Mods.Common.Traits
 		// It is unnecessary to respond every tick, we only need to respond once in a while.
 		int attackrespondcooldown = 20;
 
-		int pathDistanceSquareFactor;
+		// Re-read from the resource map whenever its generation moves (the grid was built, or its readiness changed). It is never 0.
+		int pathDistanceSquareFactor = 1;
+		int factorGeneration = -1;
 
 		public McvExpansionManagerBotModule(Actor self, McvExpansionManagerBotModuleInfo info)
 			: base(info)
@@ -395,6 +398,7 @@ namespace OpenRA.Mods.Common.Traits
 			 *     and apply some additional method to filter the indice for acceptable resource (not too low).
 			 */
 			var indiceSideLengthSquare = resourceMapModule.GetIndiceSideLength() * resourceMapModule.GetIndiceSideLength();
+			RefreshDistanceFactor();
 			switch (mcvExpansionMode)
 			{
 				/*
@@ -502,23 +506,26 @@ namespace OpenRA.Mods.Common.Traits
 						var indice = resourceMapModule.GetIndice(i);
 						var indiceCenter = indice.IndiceCenter;
 						var resourceCellsCount = indice.ResourceCellsCount;
-						var resourceCellsCenter = indice.ResourceCellsCenter;
 						var resourceCreatorLocs = indice.ResourceCreatorLocs;
 
 						if ((failedAttempts > maxFailedAttempts >> 1 && resourceCellsCount <= thresholdRes) || lastFailedCheckSpot == indiceCenter)
+							continue;
+
+						// A region with neither resource cells nor a creator has no place to go: its (0,0) centre is not a destination.
+						if (!indice.TryGetAnchor(out var anchor))
 							continue;
 
 						var attraction = 0;
 						if (mobile == null)
 						{
 							attraction = indiceSideLengthSquare >> 2;
-							attraction -= (resourceCellsCenter - mcv.Location).LengthSquared / pathDistanceSquareFactor;
+							attraction -= (anchor - mcv.Location).LengthSquared / pathDistanceSquareFactor;
 						}
 						else
 						{
 							attraction = indiceSideLengthSquare >> 1;
 
-							var path = pathfinder.FindPathToTargetCells(mcv, mcv.Location, [resourceCellsCenter], BlockedByActor.None);
+							var path = pathfinder.FindPathToTargetCells(mcv, mcv.Location, [anchor], BlockedByActor.None);
 
 							if (path == PathFinder.NoPath)
 								continue;
@@ -530,7 +537,7 @@ namespace OpenRA.Mods.Common.Traits
 						attraction += ((indiceSideLengthSquare >> 1) - Math.Abs(resourceCellsCount - (indiceSideLengthSquare >> 1))) >> 2;
 						attraction += 8 * resourceCreatorLocs.Length;
 
-						var resCenter = resourceCreatorLocs.Length == 0 || random.Next(2) > 0 ? resourceCellsCenter : resourceCreatorLocs.Random(random);
+						var resCenter = resourceCreatorLocs.Length == 0 || random.Next(2) > 0 ? anchor : resourceCreatorLocs.Random(random);
 
 						attraction -= CalculateThreats(indiceSideLengthSquare, i);
 
@@ -616,9 +623,6 @@ namespace OpenRA.Mods.Common.Traits
 				resourceMapModule = bot.Player.PlayerActor.TraitsImplementing<ResourceMapBotModule>().FirstOrDefault(t => t.IsTraitEnabled());
 				siteProviders = bot.Player.PlayerActor.TraitsImplementing<IBotMcvExpansionSiteProvider>().ToArray();
 				SwitchExpansionMode(Info.InitialExpansionMode);
-
-				pathDistanceSquareFactor = resourceMapModule.GetIndiceRowCount() * resourceMapModule.GetIndiceRowCount()
-					+ resourceMapModule.GetIndiceColumnCount() * resourceMapModule.GetIndiceColumnCount();
 
 				DeployMcvs(bot, false);
 				firstTick = false;
@@ -1091,6 +1095,16 @@ namespace OpenRA.Mods.Common.Traits
 			return (bc, null, checkspot, attraction);
 		}
 
+		// The distance divisor follows the region grid: read again when the resource map's generation moves (grid built, readiness changed).
+		void RefreshDistanceFactor()
+		{
+			if (resourceMapModule.Generation == factorGeneration)
+				return;
+
+			factorGeneration = resourceMapModule.Generation;
+			pathDistanceSquareFactor = resourceMapModule.RegionDistanceSquareFactor;
+		}
+
 		// Providers in trait order; the first answer that is not NoOpinion wins and later providers are not asked.
 		BotMcvPlan AskSiteProviders(Actor mcv, out int provider)
 		{
@@ -1114,14 +1128,24 @@ namespace OpenRA.Mods.Common.Traits
 			if (rejection == BotMcvPlanRejection.None)
 				return;
 
-			Log.Write("debug", $"AI ({player.ClientIndex}): MCV plan rejected actor={mcv.ActorID} kind={plan.Kind} cell={plan.Cell} reason={rejection}");
+			// The manager asks again for every idle MCV each scan: write the line only when the rejection changed (M4). The receipt is not gated.
+			if (rejectionLog.ShouldLog(mcv, plan.Kind, plan.Cell, rejection))
+			{
+				rejectionLog.ForgetWhere(a => a.IsDead);
+				Log.Write("debug", $"AI ({player.ClientIndex}): MCV plan rejected actor={mcv.ActorID} kind={plan.Kind} cell={plan.Cell} reason={rejection}");
+			}
+
 			SendReceipt(provider, mcv, plan, BotMcvPlanOutcome.Rejected, rejection, null);
 		}
 
 		void CloseOpenPlan(Actor mcv, BotMcvPlanOutcome outcome)
 		{
 			if (issuedPlans.Remove(mcv, out var open))
+			{
+				// An accepted plan re-arms the rejection line for this MCV.
+				rejectionLog.Forget(mcv);
 				SendReceipt(open.Provider, mcv, open.Plan, outcome, BotMcvPlanRejection.None, null);
+			}
 		}
 
 		// Same cadence as CleanActiveMcvs: no clock of its own, nothing when no plan is open.
@@ -1152,6 +1176,8 @@ namespace OpenRA.Mods.Common.Traits
 						issuedPlans[replacement] = open;
 						break;
 					case McvPlanSettlement.Deployed:
+						// The new yard's region is refreshed next (at most every second refresh, ResourceRefreshCursor), so the map learns it quickly.
+						resourceMapModule?.MarkDirty(replacement.Location);
 						SendReceipt(open.Provider, mcv, open.Plan, BotMcvPlanOutcome.Deployed, BotMcvPlanRejection.None, replacement);
 						break;
 					default:
