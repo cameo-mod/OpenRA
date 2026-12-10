@@ -41,7 +41,15 @@ namespace OpenRA.Test
 
 		static object Trigger(ActorMap map, string field, int id) => ((IDictionary)Get(map, field))[id];
 		static void AddCurrentActor(object trigger, Actor actor) => ((HashSet<Actor>)Get(trigger, "currentActors")).Add(actor);
-		static Actor ActorStub() => (Actor)RuntimeHelpers.GetUninitializedObject(typeof(Actor));
+
+		// Actors are equal by ActorID, so a test that needs two distinct actors in one set gives them ids.
+		static Actor ActorStub(uint id = 0)
+		{
+			var actor = (Actor)RuntimeHelpers.GetUninitializedObject(typeof(Actor));
+			Set(actor, "ActorID", id);
+			return actor;
+		}
+
 		static void Tick(ActorMap map) => ((ITick)map).Tick(null);
 
 		[Test]
@@ -127,6 +135,157 @@ namespace OpenRA.Test
 			Assert.That((bool)Get(Trigger(map, "proximityTriggers", added), "Dirty"), Is.True);
 			Tick(map);
 			Assert.That((bool)Get(Trigger(map, "proximityTriggers", added), "Dirty"), Is.False);
+		}
+
+		// A cell trigger with a real footprint: the stub map has no influence layer, so the footprint is
+		// set directly and the influence table is seeded the way AddCellTrigger would have seeded it.
+		static int AddCellTriggerOnCell(ActorMap map, CPos cell, Action<Actor> onExit = null)
+		{
+			var id = map.AddCellTrigger([], null, onExit);
+			var trigger = Trigger(map, "cellTriggers", id);
+			Set(trigger, "Footprint", new[] { cell });
+
+			// The stub map has no influence layer, so the tick must never rescan this footprint.
+			Set(trigger, "Dirty", false);
+			var influence = (IDictionary)Get(map, "cellTriggerInfluence");
+			if (!influence.Contains(cell))
+				influence[cell] = Activator.CreateInstance(influence.GetType().GetGenericArguments()[1]);
+			((IList)influence[cell]).Add(trigger);
+			return id;
+		}
+
+		static int BinTriggerCount(ActorMap map) => ((IList)Get(((Array)Get(map, "bins")).GetValue(0), "ProximityTriggers")).Count;
+		static int InfluenceKeys(ActorMap map) => ((IDictionary)Get(map, "cellTriggerInfluence")).Count;
+
+		[Test]
+		public void TenThousandAddRemoveCyclesReturnEveryTableToItsBaseline()
+		{
+			var map = EmptyMap();
+			var liveActor = ActorStub(1);
+			for (var i = 0; i < 3; i++)
+			{
+				var live = map.AddProximityTrigger(WPos.Zero, new WDist(512), WDist.Zero, null, null);
+				AddCurrentActor(Trigger(map, "proximityTriggers", live), liveActor);
+
+				// Not dirty: the live triggers are not rescanned, so their actor stays to be checked at the end.
+				Set(Trigger(map, "proximityTriggers", live), "Dirty", false);
+			}
+
+			var liveCell = AddCellTriggerOnCell(map, new CPos(1, 1));
+			AddCurrentActor(Trigger(map, "cellTriggers", liveCell), liveActor);
+
+			var baselineProximity = map.ActiveProximityTriggers;
+			var baselineCell = map.ActiveCellTriggers;
+			var baselineBin = BinTriggerCount(map);
+			var baselineInfluence = InfluenceKeys(map);
+			var baselineCreated = map.CreatedTriggers;
+			Assert.That(baselineProximity, Is.EqualTo(3));
+			Assert.That(baselineCell, Is.EqualTo(1));
+			Assert.That(baselineBin, Is.EqualTo(3));
+
+			var staleActor = ActorStub(2);
+			var proximityExits = 0;
+			var cellExits = 0;
+			for (var i = 0; i < 10000; i++)
+			{
+				var p = map.AddProximityTrigger(WPos.Zero, new WDist(512), WDist.Zero, null, _ => proximityExits++);
+				AddCurrentActor(Trigger(map, "proximityTriggers", p), staleActor);
+				var c = AddCellTriggerOnCell(map, new CPos(2, 2), _ => cellExits++);
+				AddCurrentActor(Trigger(map, "cellTriggers", c), staleActor);
+
+				// The tables must stay bounded while the churn goes on, not only at the end.
+				if (i % 500 == 0)
+				{
+					Tick(map);
+					Assert.That(map.ActiveProximityTriggers, Is.EqualTo(baselineProximity + 1));
+					Assert.That(map.ActiveCellTriggers, Is.EqualTo(baselineCell + 1));
+				}
+
+				var proximity = Trigger(map, "proximityTriggers", p);
+				var cell = Trigger(map, "cellTriggers", c);
+				map.RemoveProximityTrigger(p);
+				map.RemoveCellTrigger(c);
+
+				// A retired trigger keeps no actor and a stale update cannot bring it back.
+				Assert.That(((HashSet<Actor>)Get(proximity, "currentActors")).Count, Is.Zero);
+				Assert.That(((HashSet<Actor>)Get(cell, "currentActors")).Count, Is.Zero);
+				map.UpdateProximityTrigger(p, WPos.Zero, new WDist(1024), WDist.Zero);
+				map.RemoveProximityTrigger(p);
+				map.RemoveCellTrigger(c);
+			}
+
+			Tick(map);
+			Assert.That(map.ActiveProximityTriggers, Is.EqualTo(baselineProximity));
+			Assert.That(map.ActiveCellTriggers, Is.EqualTo(baselineCell));
+			Assert.That(BinTriggerCount(map), Is.EqualTo(baselineBin), "No retired trigger may stay in a bin.");
+			Assert.That(InfluenceKeys(map), Is.EqualTo(baselineInfluence), "No empty influence list may stay behind.");
+			Assert.That(map.CreatedTriggers, Is.EqualTo(baselineCreated + 20000));
+			Assert.That(map.RemovedProximityTriggers, Is.EqualTo(10000));
+			Assert.That(map.RemovedCellTriggers, Is.EqualTo(10000));
+
+			// Proximity removal ends the trigger's actors once; cell removal never emits exits.
+			Assert.That(proximityExits, Is.EqualTo(10000));
+			Assert.That(cellExits, Is.Zero);
+
+			// The live triggers were never disturbed.
+			foreach (var live in ((IDictionary)Get(map, "proximityTriggers")).Values)
+				Assert.That((HashSet<Actor>)Get(live, "currentActors"), Does.Contain(liveActor));
+			Assert.That((HashSet<Actor>)Get(Trigger(map, "cellTriggers", liveCell), "currentActors"), Does.Contain(liveActor));
+		}
+
+		[Test]
+		public void ATriggerThatRetiresItselfFromItsOwnExitCallbackNeitherThrowsNorFiresAgain()
+		{
+			var map = EmptyMap();
+			var proximityExits = 0;
+			var proximityId = -1;
+			proximityId = map.AddProximityTrigger(WPos.Zero, WDist.Zero, WDist.Zero, null, _ =>
+			{
+				proximityExits++;
+				map.RemoveProximityTrigger(proximityId);
+			});
+			AddCurrentActor(Trigger(map, "proximityTriggers", proximityId), ActorStub(3));
+			AddCurrentActor(Trigger(map, "proximityTriggers", proximityId), ActorStub(4));
+
+			var cellExits = 0;
+			var cellId = -1;
+			cellId = map.AddCellTrigger([], null, _ =>
+			{
+				cellExits++;
+				map.RemoveCellTrigger(cellId);
+			});
+			AddCurrentActor(Trigger(map, "cellTriggers", cellId), ActorStub(3));
+			AddCurrentActor(Trigger(map, "cellTriggers", cellId), ActorStub(4));
+
+			Assert.DoesNotThrow(() => Tick(map));
+			Assert.DoesNotThrow(() => Tick(map));
+			Assert.That(proximityExits, Is.EqualTo(1), "The retired trigger stops at once; its second actor is not announced by the tick.");
+			Assert.That(cellExits, Is.EqualTo(1));
+			Assert.That(map.ActiveProximityTriggers, Is.Zero);
+			Assert.That(map.ActiveCellTriggers, Is.Zero);
+		}
+
+		[Test]
+		public void TheLifecycleCountersTrackCreatedActiveAndRemoved()
+		{
+			var map = EmptyMap();
+			var a = map.AddProximityTrigger(WPos.Zero, WDist.Zero, WDist.Zero, null, null);
+			var b = map.AddProximityTrigger(WPos.Zero, WDist.Zero, WDist.Zero, null, null);
+			var c = map.AddCellTrigger([], null, null);
+			Assert.That(map.CreatedTriggers, Is.EqualTo(3));
+			Assert.That(map.ActiveProximityTriggers, Is.EqualTo(2));
+			Assert.That(map.ActiveCellTriggers, Is.EqualTo(1));
+
+			map.RemoveProximityTrigger(a);
+			map.RemoveProximityTrigger(a);
+			map.RemoveCellTrigger(c);
+			map.RemoveCellTrigger(c);
+			Assert.That(map.ActiveProximityTriggers, Is.EqualTo(1));
+			Assert.That(map.ActiveCellTriggers, Is.Zero);
+			Assert.That(map.RemovedProximityTriggers, Is.EqualTo(1), "A repeated removal is not counted twice.");
+			Assert.That(map.RemovedCellTriggers, Is.EqualTo(1));
+			Assert.That(map.CreatedTriggers, Is.EqualTo(3));
+			Assert.That(b, Is.Not.EqualTo(a));
 		}
 	}
 }

@@ -64,6 +64,16 @@ namespace OpenRA.Mods.Common.Traits
 				Dirty = true;
 			}
 
+			// Called exactly once, by ActorMap, when the trigger leaves the id tables. A retired trigger
+			// must not keep its actor sets: they hold Actor references that would stay reachable for as
+			// long as anything still holds the trigger (the callbacks' owners, an in-flight Tick).
+			public void Retire()
+			{
+				Removed = true;
+				oldActors.Clear();
+				currentActors.Clear();
+			}
+
 			public void Tick(ActorMap actorMap)
 			{
 				if (Removed || !Dirty)
@@ -178,11 +188,19 @@ namespace OpenRA.Mods.Common.Traits
 				Dirty = false;
 			}
 
+			// Called exactly once, by ActorMap, when the trigger leaves the id tables and its bins.
+			// Exit callbacks run first, in the unchanged order; the sets are cleared afterwards so
+			// a retired trigger no longer keeps its actors reachable. Tick returns on Removed before
+			// it advances any enumerator, so clearing here is safe when a callback retires its own trigger.
 			public void Dispose()
 			{
+				Removed = true;
 				if (onActorExited != null)
 					foreach (var a in currentActors)
 						onActorExited(a);
+
+				oldActors.Clear();
+				currentActors.Clear();
 			}
 		}
 
@@ -194,6 +212,8 @@ namespace OpenRA.Mods.Common.Traits
 		readonly List<KeyValuePair<int, CellTrigger>> cellTriggerSnapshot = [];
 		readonly List<KeyValuePair<int, ProximityTrigger>> proximityTriggerSnapshot = [];
 		int nextTriggerId;
+		int removedCellTriggers;
+		int removedProximityTriggers;
 
 		CellLayer<InfluenceNode>[] influence;
 
@@ -604,19 +624,32 @@ namespace OpenRA.Mods.Common.Traits
 			return cellTriggerInfluence.Keys;
 		}
 
+		// Trigger lifecycle counters (TRIGGER-RETIRE-01 / SIM-AGG): plain ints, always on, no cost.
+		// Created = every trigger ever added (ids are never reused); active = what Tick still visits.
+		public int ActiveCellTriggers => cellTriggers.Count;
+		public int ActiveProximityTriggers => proximityTriggers.Count;
+		public int RemovedCellTriggers => removedCellTriggers;
+		public int RemovedProximityTriggers => removedProximityTriggers;
+		public int CreatedTriggers => nextTriggerId;
+
 		public void RemoveCellTrigger(int id)
 		{
 			if (!cellTriggers.Remove(id, out var trigger))
 				return;
 
 			// Cell trigger removal intentionally does not emit exit callbacks.
-			trigger.Removed = true;
+			removedCellTriggers++;
+			trigger.Retire();
 			foreach (var c in trigger.Footprint)
 			{
-				if (!cellTriggerInfluence.ContainsKey(c))
+				if (!cellTriggerInfluence.TryGetValue(c, out var influencing))
 					continue;
 
-				cellTriggerInfluence[c].RemoveAll(t => t == trigger);
+				influencing.RemoveAll(t => t == trigger);
+
+				// An empty list is a stale key: drop it so the table returns to its baseline.
+				if (influencing.Count == 0)
+					cellTriggerInfluence.Remove(c);
 			}
 		}
 
@@ -638,6 +671,7 @@ namespace OpenRA.Mods.Common.Traits
 				return;
 
 			// Remove the ID first so reentrant removal from an exit callback is a no-op.
+			removedProximityTriggers++;
 			t.Removed = true;
 			foreach (var bin in BinsInBox(t.TopLeft, t.BottomRight))
 				bin.ProximityTriggers.Remove(t);
