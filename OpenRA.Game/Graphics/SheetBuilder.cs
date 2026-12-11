@@ -177,6 +177,41 @@ namespace OpenRA.Graphics
 			rowHeight = 0;
 		}
 
+		/// <summary>
+		/// SPRITE-POOL-KEY-01 part B: disposes and removes exactly the given sheet objects (compared by reference) that
+		/// this builder owns, and returns how many. If the current sheet is one of them the builder starts a new session,
+		/// so the next sprite gets a fresh sheet. Every sprite on a released sheet is dead: the caller must drop them first.
+		/// </summary>
+		public int ReleaseSheets(IReadOnlyCollection<Sheet> release)
+		{
+			var released = 0;
+			for (var i = sheets.Count - 1; i >= 0; i--)
+			{
+				var sheet = sheets[i];
+				var found = false;
+				foreach (var r in release)
+				{
+					if (ReferenceEquals(r, sheet))
+					{
+						found = true;
+						break;
+					}
+				}
+
+				if (!found)
+					continue;
+
+				if (ReferenceEquals(sheet, Current))
+					BeginNewSession();
+
+				sheet.Dispose();
+				sheets.RemoveAt(i);
+				released++;
+			}
+
+			return released;
+		}
+
 		public void Dispose()
 		{
 			foreach (var sheet in sheets)

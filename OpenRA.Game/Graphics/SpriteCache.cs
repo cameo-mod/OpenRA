@@ -167,10 +167,17 @@ namespace OpenRA.Graphics
 		// allocation during loading) at a fraction of its all-at-once size.
 		const int MaxFilesPerWave = 256;
 
-		public void LoadReservations(ModData modData)
+		/// <summary>
+		/// mapLoad is true only for the load of a map that is about to be played (ModData.PrepareMap). Only such a load may
+		/// drop old pool sessions to meet the pool's byte budget; every other caller leaves the pool's sheets alone.
+		/// </summary>
+		public void LoadReservations(ModData modData, bool mapLoad = false)
 		{
 			var cacheHits = 0;
 			var cacheMisses = 0;
+			var droppedSessions = 0;
+			long droppedBytes = 0;
+			pool?.BeginLoad();
 
 			// Resolve each filename to its source on the main thread before anything else.
 			// fileIndex is a Cache<> backed by a plain Dictionary — not safe for concurrent writes.
@@ -234,12 +241,28 @@ namespace OpenRA.Graphics
 
 						var frames = rs.Frames.IsDefaultOrEmpty ? Enumerable.Range(0, frameCount) : (IEnumerable<int>)rs.Frames;
 						foreach (var i in frames)
-							resolved[i] = pool.ResolvedSprites[(id, i, rs.Premultiplied, rs.CacheKey)];
+						{
+							var sprite = pool.ResolvedSprites[(id, i, rs.Premultiplied, rs.CacheKey)];
+							pool.NoteUsed(sprite);
+							resolved[i] = sprite;
+						}
 
 						cacheHits++;
 					}
 
 					reservationsByFilename.Remove(filename);
+				}
+
+				// SPRITE-POOL-KEY-01 part B: the one place where pool sessions are dropped. It runs on the loading screen
+				// of a map load, after the pre-pass marked every session this map is served from and before anything is
+				// packed. A file that loses some of its frames here is the partial case above: it is decoded again and
+				// only its missing frames are packed.
+				if (mapLoad)
+				{
+					(droppedSessions, droppedBytes) = pool.EvictToBudget();
+					if (pool.BudgetBytes > 0 && pool.ResidentBytes > pool.BudgetBytes)
+						Log.Write("perf", $"LoadReservations: sprite pool holds {pool.ResidentBytes / (1024 * 1024)} MiB in sessions the last " +
+							$"{SpriteCachePool.ProtectedLoads} loads use, above the budget of {pool.BudgetBytes / (1024 * 1024)} MiB; nothing more can be dropped");
 				}
 			}
 
@@ -416,9 +439,14 @@ namespace OpenRA.Graphics
 
 						// Premultiplied and non-premultiplied sprites must be cached separately
 						// to cover the case where the same image is requested in both versions.
-						spritesForToken[frameIndex] = poolSource.HasValue
+						var packed = poolSource.HasValue
 							? pool.ResolvedSprites.GetOrAdd((poolSource.Value, frameIndex, premultiplied, cacheKey), _ => Pack())
 							: localSprites.GetOrAdd((filename, frameIndex, premultiplied, cacheKey), _ => Pack());
+
+						// A new sheet joins this load's session; a sprite another load packed keeps its session in use.
+						// Sprites that bypass the pool sit on the same shared sheets, so they are counted too.
+						pool?.NoteUsed(packed);
+						spritesForToken[frameIndex] = packed;
 
 						modData?.LoadScreen?.Display();
 					}
@@ -450,7 +478,9 @@ namespace OpenRA.Graphics
 			}
 
 			Log.Write("perf", $"LoadReservations: hits={cacheHits} misses={cacheMisses} packed={spritesPacked}, {sheetCount} resident sheets, " +
-				$"{totalBytes / (1024 * 1024)} MiB total, overlay files={overlayFiles}, files without identity={filesWithoutIdentity}");
+				$"{totalBytes / (1024 * 1024)} MiB total, overlay files={overlayFiles}, files without identity={filesWithoutIdentity}" +
+				(pool != null ? $", pool sessions={pool.SessionCount} ({pool.ResidentBytes / (1024 * 1024)} MiB), " +
+					$"dropped sessions={droppedSessions} ({droppedBytes / (1024 * 1024)} MiB)" : ""));
 		}
 
 		public Sprite[] ResolveSprites(int token)

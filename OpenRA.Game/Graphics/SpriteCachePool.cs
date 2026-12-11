@@ -11,6 +11,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using OpenRA.FileSystem;
 
@@ -117,6 +118,51 @@ namespace OpenRA.Graphics
 		// without opening the file again, even for reservations that wanted all frames (Frames == null).
 		public readonly Dictionary<SpriteSourceId, int> FrameCounts = [];
 
+		// SPRITE-POOL-KEY-01 part B: a sprite cannot be removed from an atlas, so the unit of eviction is the group of
+		// sheets that one load opened (a session). LastUsedLoad is the last load that packed into it or was served from it.
+		sealed class Session
+		{
+			public readonly int Id;
+			public readonly List<Sheet> Sheets = [];
+			public long Bytes;
+			public int LastUsedLoad;
+
+			public Session(int id) { Id = id; }
+		}
+
+		/// <summary>
+		/// A session is never dropped while one of the last ProtectedLoads loads used it: the load that is running, and
+		/// the one before it (whose world may still hold its sprites while the next map is prepared).
+		/// </summary>
+		public const int ProtectedLoads = 2;
+
+		readonly List<Session> sessions = [];
+		readonly Dictionary<Sheet, Session> sessionsBySheet = new(ReferenceEqualityComparer.Instance);
+		Session currentSession;
+		Sheet lastUsedSheet;
+		int nextSessionId = 1;
+
+		/// <summary>Resident sheet bytes above which a map load may drop old sessions. 0 or less = no limit (nothing is ever dropped).</summary>
+		public long BudgetBytes { get; set; }
+
+		/// <summary>Number of loads that used this pool. One per SpriteCache.LoadReservations.</summary>
+		public int LoadCounter { get; private set; }
+
+		public int SessionCount => sessions.Count;
+
+		/// <summary>Bytes of all sheets that belong to a session: width x height x channels.</summary>
+		public long ResidentBytes
+		{
+			get
+			{
+				long total = 0;
+				foreach (var s in sessions)
+					total += s.Bytes;
+
+				return total;
+			}
+		}
+
 		public SpriteCachePool(int bgraSheetSize, int indexedSheetSize, int bgraSheetMargin = 1, int indexedSheetMargin = 1)
 		{
 			this.bgraSheetSize = bgraSheetSize;
@@ -143,6 +189,105 @@ namespace OpenRA.Graphics
 
 		public IReadOnlyDictionary<SheetType, SheetBuilder> SheetBuilders => sheetBuilders;
 
+		/// <summary>Start of one SpriteCache.LoadReservations. Sheets packed from now on form a new session.</summary>
+		public void BeginLoad()
+		{
+			LoadCounter++;
+			currentSession = null;
+			lastUsedSheet = null;
+		}
+
+		/// <summary>
+		/// The running load uses this sprite (served from the pool, or packed just now). A sheet that is not yet in a
+		/// session joins the session of the running load.
+		/// </summary>
+		public void NoteUsed(Sprite sprite)
+		{
+			var sheet = sprite?.Sheet;
+			if (sheet == null || ReferenceEquals(sheet, lastUsedSheet))
+				return;
+
+			lastUsedSheet = sheet;
+			if (!sessionsBySheet.TryGetValue(sheet, out var session))
+			{
+				if (currentSession == null)
+				{
+					currentSession = new Session(nextSessionId++);
+					sessions.Add(currentSession);
+				}
+
+				session = currentSession;
+				session.Sheets.Add(sheet);
+				session.Bytes += (long)sheet.Size.Width * sheet.Size.Height * (sheet.Type == SheetType.BGRA ? 4 : 1);
+				sessionsBySheet[sheet] = session;
+			}
+
+			session.LastUsedLoad = LoadCounter;
+		}
+
+		/// <summary>The last load that used the session of this sheet, or -1 when the sheet is in no session.</summary>
+		public int LastUsedLoadOf(Sheet sheet)
+		{
+			return sheet != null && sessionsBySheet.TryGetValue(sheet, out var session) ? session.LastUsedLoad : -1;
+		}
+
+		/// <summary>
+		/// Drops the least recently used sessions until the resident bytes fit the budget. A session used by one of the
+		/// last ProtectedLoads loads is never dropped, so the result can stay above the budget (the caller logs that).
+		/// Dropping a session disposes its sheets, removes them from their builder and removes every pooled sprite on them.
+		/// FrameCounts stay: they are still true, and a file with missing frames is simply decoded again.
+		/// Only SpriteCache.LoadReservations calls this, on a map load, after its pool pre-pass.
+		/// </summary>
+		public (int Sessions, long Bytes) EvictToBudget()
+		{
+			if (BudgetBytes <= 0)
+				return (0, 0);
+
+			var resident = ResidentBytes;
+			if (resident <= BudgetBytes)
+				return (0, 0);
+
+			List<Session> drop = null;
+			long dropBytes = 0;
+			foreach (var session in sessions.OrderBy(s => s.LastUsedLoad).ThenBy(s => s.Id))
+			{
+				if (resident - dropBytes <= BudgetBytes || LoadCounter - session.LastUsedLoad < ProtectedLoads)
+					break;
+
+				(drop ??= []).Add(session);
+				dropBytes += session.Bytes;
+			}
+
+			if (drop == null)
+				return (0, 0);
+
+			var sheets = new HashSet<Sheet>(ReferenceEqualityComparer.Instance);
+			foreach (var session in drop)
+			{
+				foreach (var sheet in session.Sheets)
+				{
+					sheets.Add(sheet);
+					sessionsBySheet.Remove(sheet);
+				}
+
+				sessions.Remove(session);
+			}
+
+			var deadKeys = new List<(SpriteSourceId Source, int FrameIndex, bool Premultiplied, object CacheKey)>();
+			foreach (var kv in ResolvedSprites)
+				if (sheets.Contains(kv.Value.Sheet))
+					deadKeys.Add(kv.Key);
+
+			foreach (var key in deadKeys)
+				ResolvedSprites.Remove(key);
+
+			foreach (var sb in sheetBuilders.Values)
+				sb.ReleaseSheets(sheets);
+
+			lastUsedSheet = null;
+			return (drop.Count, dropBytes);
+		}
+
 		public void Dispose()
 		{
 			foreach (var sb in sheetBuilders.Values)
@@ -151,6 +296,10 @@ namespace OpenRA.Graphics
 			sheetBuilders.Clear();
 			ResolvedSprites.Clear();
 			FrameCounts.Clear();
+			sessions.Clear();
+			sessionsBySheet.Clear();
+			currentSession = null;
+			lastUsedSheet = null;
 		}
 	}
 }
