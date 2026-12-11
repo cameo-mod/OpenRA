@@ -55,6 +55,16 @@ namespace OpenRA.Mods.Common.Traits
 		[Desc("Per-band amounts paired one-to-one with FalloffRanges. Must be the same length.")]
 		public readonly int[] FalloffAmounts = null;
 
+		[Desc("AURA-03: take the targets from consumers (PhysicalStateAuraConsumer) instead of an own proximity trigger.",
+			"The source keeps its band table, Interval, enabled state and apply timing, but holds no ActorMap trigger and",
+			"scans nothing; only actors with an ACTIVE consumer trait that came within reach are charged.",
+			"False (the default) is the original trigger-per-source behaviour.")]
+		public readonly bool ConsumerDriven = false;
+
+		// AURA-03: how far beyond its own reach a consumer-driven source looks for consumers when its owner changed
+		// (see PhysicalStateAura.RefindConsumers and PhysicalStateAuraConsumerInfo.CheckReach).
+		public const int RefindMargin = 2048;
+
 		public bool UseFalloff { get; private set; }
 		public WDist FalloffMaxRange { get; private set; }
 		long[] falloffRangesSq;
@@ -63,15 +73,31 @@ namespace OpenRA.Mods.Common.Traits
 		{
 			base.RulesetLoaded(rules, ai);
 
-			if (FalloffRanges == null || FalloffRanges.Length == 0)
-				return;
+			if (FalloffRanges != null && FalloffRanges.Length > 0)
+			{
+				if (FalloffAmounts == null || FalloffAmounts.Length != FalloffRanges.Length)
+					throw new YamlException($"{nameof(PhysicalStateAura)}: FalloffRanges and FalloffAmounts must have the same number of entries.");
 
-			if (FalloffAmounts == null || FalloffAmounts.Length != FalloffRanges.Length)
-				throw new YamlException($"{nameof(PhysicalStateAura)}: FalloffRanges and FalloffAmounts must have the same number of entries.");
+				UseFalloff = true;
+				falloffRangesSq = FalloffRanges.Select(r => (long)r.Length * r.Length).ToArray();
+				FalloffMaxRange = FalloffRanges.Aggregate(WDist.Zero, (max, r) => r > max ? r : max);
+			}
 
-			UseFalloff = true;
-			falloffRangesSq = FalloffRanges.Select(r => (long)r.Length * r.Length).ToArray();
-			FalloffMaxRange = FalloffRanges.Aggregate(WDist.Zero, (max, r) => r > max ? r : max);
+			// AURA-03: a driven source on an actor that also carries a consumer of its state must be reachable by it and re-findable
+			// after an owner change. Only the same actor is checked here; the loaded config puts both on ^EnemyInProximity.
+			if (ConsumerDriven && ai != null)
+			{
+				var reach = UseFalloff ? FalloffMaxRange : Range;
+				foreach (var consumer in ai.TraitInfos<PhysicalStateAuraConsumerInfo>())
+				{
+					if (consumer.PhysicalStateName != PhysicalStateName)
+						continue;
+
+					var problem = PhysicalStateAuraConsumerInfo.CheckReach(reach, MoveRecalculationThreshold, consumer.Range, consumer.Padding, consumer.MoveRecalculationThreshold);
+					if (problem != null)
+						throw new YamlException($"{nameof(PhysicalStateAura)} on {ai.Name}: {problem}");
+				}
+			}
 		}
 
 		// Sum of every band whose range covers the given horizontal distance, reproducing the old
@@ -90,13 +116,23 @@ namespace OpenRA.Mods.Common.Traits
 	}
 
 	public class PhysicalStateAura : ConditionalTrait<PhysicalStateAuraInfo>,
-		ITick, INotifyAddedToWorld, INotifyRemovedFromWorld, INotifyOtherProduction, INotifyMoving
+		ITick, INotifyAddedToWorld, INotifyRemovedFromWorld, INotifyOtherProduction, INotifyMoving, INotifyOwnerChanged, IConsumerDrivenAuraSource
 	{
 		readonly Actor self;
 		readonly HashSet<Actor> affectedActors = new();
 
+		// AURA-03: the consumers this source charges (ConsumerDriven only). Registered by their own trigger, never by a
+		// trigger of this source. The scratch list lets the apply loop survive a consumer leaving during the loop.
+		readonly Dictionary<Actor, PhysicalState> consumers = new();
+		readonly List<KeyValuePair<Actor, PhysicalState>> consumerScratch = new();
+
+		// AURA-03: how far beyond its own range a driven source looks for consumers when its owner changed. The loaded rules
+		// guarantee (PhysicalStateAuraConsumerInfo.CheckReach) that every consumer that can hold this source is inside it.
+		static readonly WDist RefindMargin = new(PhysicalStateAuraInfo.RefindMargin);
+
 		int proximityTrigger;
 		bool triggerRegistered;
+		bool ownerChanged;
 		int tickCount;
 		WPos cachedPosition;
 		WDist cachedRange;
@@ -119,12 +155,24 @@ namespace OpenRA.Mods.Common.Traits
 			cachedPosition = self.CenterPosition;
 			if (cachedRange.Length > 0)
 				RegisterTrigger();
+
+			if (ownerChanged)
+			{
+				ownerChanged = false;
+				RefindConsumers();
+			}
 		}
 
 		void INotifyRemovedFromWorld.RemovedFromWorld(Actor self)
 		{
 			RetireTrigger();
 			affectedActors.Clear();
+
+			// AURA-03: the registered consumers are kept. A consumer-driven source has no trigger to retire; its consumers leave
+			// through their own exit events (the source is no longer in any bin, so the next evaluation of their trigger fires
+			// the exit), and a source that is removed and added again within one tick produces no event at all. Clearing here
+			// would then lose the registration for good. Nothing is charged while the source is out of the world (it is not
+			// ticked), and the gate in ApplyToConsumers re-checks the range against the position cached when it returns.
 		}
 
 		// The proximity trigger exists only while the aura has range. A disabled one (range zero) has nobody to
@@ -133,6 +181,11 @@ namespace OpenRA.Mods.Common.Traits
 		// Each trigger is added, moved and retired through these three methods (add once, remove once).
 		void RegisterTrigger()
 		{
+			// AURA-03: a consumer-driven source never owns a trigger; its cachedPosition/cachedRange still follow the
+			// same rules below, because they are the geometry the apply gate uses.
+			if (Info.ConsumerDriven)
+				return;
+
 			proximityTrigger = self.World.ActorMap.AddProximityTrigger(cachedPosition, cachedRange, cachedVRange, ActorEntered, ActorExited);
 			triggerRegistered = true;
 		}
@@ -148,6 +201,9 @@ namespace OpenRA.Mods.Common.Traits
 
 		void MoveTrigger()
 		{
+			if (Info.ConsumerDriven)
+				return;
+
 			if (triggerRegistered)
 				self.World.ActorMap.UpdateProximityTrigger(proximityTrigger, cachedPosition, cachedRange, cachedVRange);
 			else if (cachedRange.Length > 0)
@@ -200,7 +256,10 @@ namespace OpenRA.Mods.Common.Traits
 			if (++tickCount >= Info.Interval)
 			{
 				tickCount = 0;
-				ApplyEffect();
+				if (Info.ConsumerDriven)
+					ApplyToConsumers();
+				else
+					ApplyEffect();
 			}
 		}
 
@@ -247,6 +306,100 @@ namespace OpenRA.Mods.Common.Traits
 				affectedActors.Remove(actor);
 		}
 
+		// AURA-03. The geometry the source's own proximity trigger would have used: the actor is in the world and passes
+		// the shared ActorMap.IsWithinProximity predicate (the one FillProximityActors, ProximityExternalCondition and
+		// UnitProducedByOther use) against the source's cached position and range. The cached position and range follow
+		// the same MoveRecalculationThreshold rules in Tick.
+		bool InTriggerRange(Actor actor)
+		{
+			return actor.IsInWorld
+				&& ActorMap.IsWithinProximity(self.World.Map, cachedPosition, actor.CenterPosition,
+					cachedRange.LengthSquared, cachedVRange.LengthSquared);
+		}
+
+		// AURA-03: the same per-target step as ApplyEffect (the source's own table, ApplyChange(amount, source) in the
+		// source's own tick), applied to the registered consumers instead of a trigger-fed set.
+		void ApplyToConsumers()
+		{
+			if (consumers.Count == 0)
+				return;
+
+			// A condition change caused by one consumer's new value can make another consumer leave; iterate a copy.
+			consumerScratch.Clear();
+			foreach (var kv in consumers)
+				consumerScratch.Add(kv);
+
+			foreach (var kv in consumerScratch)
+			{
+				var actor = kv.Key;
+				if (actor.Disposed || actor.IsDead)
+				{
+					consumers.Remove(actor);
+					continue;
+				}
+
+				if (!consumers.ContainsKey(actor) || !InTriggerRange(actor))
+					continue;
+
+				var amount = Info.UseFalloff
+					? Info.AmountForDistanceSq((actor.CenterPosition - self.CenterPosition).HorizontalLengthSquared)
+					: Info.AmountPerTick;
+
+				if (amount != 0)
+					kv.Value.ApplyChange(amount, self);
+			}
+
+			consumerScratch.Clear();
+		}
+
+		// AURA-03. Actor.ChangeOwnerSync removes the actor from the world, changes the owner and adds it again. The old trigger path
+		// re-read every relationship afterwards (retiring the trigger on removal and creating a new one on the re-add reports every
+		// actor in reach as a new entry). A consumer's finding trigger sees nothing when the source leaves and returns inside one
+		// tick, so a driven source re-finds its consumers itself, once, when it is added back after an owner change. Ownership
+		// changes are rare, so a box query here costs nothing per tick.
+		void INotifyOwnerChanged.OnOwnerChanged(Actor self, Player oldOwner, Player newOwner)
+		{
+			if (Info.ConsumerDriven)
+				ownerChanged = true;
+		}
+
+		void RefindConsumers()
+		{
+			consumers.Clear();
+
+			var reach = EffectiveRange + RefindMargin;
+			var delta = new WVec(reach, reach, WDist.Zero);
+			foreach (var a in self.World.ActorMap.ActorsInBox(cachedPosition - delta, cachedPosition + delta))
+				a.TraitOrDefault<PhysicalStateAuraConsumer>()?.Rejoin(self);
+		}
+
+		string IConsumerDrivenAuraSource.AuraPhysicalStateName => Info.PhysicalStateName;
+		bool IConsumerDrivenAuraSource.ConsumerDriven => Info.ConsumerDriven;
+
+		// The same entry checks as ActorEntered (disposed, own aura, relationship at entry), for a consumer found by its own trigger.
+		bool IConsumerDrivenAuraSource.TryAddConsumer(Actor consumer, PhysicalState state)
+		{
+			if (!Info.ConsumerDriven || consumer.Disposed || self.Disposed)
+				return false;
+
+			if (consumer == self && !Info.AffectsParent)
+				return false;
+
+			if (consumers.ContainsKey(consumer))
+				return true;
+
+			if (!Info.ValidRelationships.HasRelationship(self.Owner.RelationshipWith(consumer.Owner)))
+				return false;
+
+			consumers.Add(consumer, state);
+			return true;
+		}
+
+		void IConsumerDrivenAuraSource.RemoveConsumer(Actor consumer)
+		{
+			consumers.Remove(consumer);
+		}
+
 		void ActorEntered(Actor a)
 		{
 			if (a.Disposed || self.Disposed)
@@ -276,6 +429,11 @@ namespace OpenRA.Mods.Common.Traits
 
 		void INotifyOtherProduction.UnitProducedByOther(Actor self, Actor producer, Actor produced, string productionType, TypeDictionary init)
 		{
+			// AURA-03: a consumer-driven source has no set; a produced consumer registers through its own trigger.
+			// (It also has no trigger, so the triggerRegistered check below would return anyway; this keeps the intent explicit.)
+			if (Info.ConsumerDriven)
+				return;
+
 			if (IsTraitDisabled || !triggerRegistered || !produced.IsInWorld || produced.OccupiesSpace == null)
 				return;
 
