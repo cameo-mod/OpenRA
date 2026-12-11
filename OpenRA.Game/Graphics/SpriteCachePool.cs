@@ -235,7 +235,8 @@ namespace OpenRA.Graphics
 		/// Drops the least recently used sessions until the resident bytes fit the budget. A session used by one of the
 		/// last ProtectedLoads loads is never dropped, so the result can stay above the budget (the caller logs that).
 		/// Dropping a session disposes its sheets, removes them from their builder and removes every pooled sprite on them.
-		/// FrameCounts stay: they are still true, and a file with missing frames is simply decoded again.
+		/// A source that has no pooled sprite left also loses its FrameCounts entry, so the pool does not keep keys (and
+		/// through them package instances) of files it no longer holds; such a file is simply decoded again.
 		/// Only SpriteCache.LoadReservations calls this, on a map load, after its pool pre-pass.
 		/// </summary>
 		public (int Sessions, long Bytes) EvictToBudget()
@@ -280,6 +281,18 @@ namespace OpenRA.Graphics
 
 			foreach (var key in deadKeys)
 				ResolvedSprites.Remove(key);
+
+			var liveSources = new HashSet<SpriteSourceId>();
+			foreach (var key in ResolvedSprites.Keys)
+				liveSources.Add(key.Source);
+
+			var deadSources = new List<SpriteSourceId>();
+			foreach (var source in FrameCounts.Keys)
+				if (!liveSources.Contains(source))
+					deadSources.Add(source);
+
+			foreach (var source in deadSources)
+				FrameCounts.Remove(source);
 
 			foreach (var sb in sheetBuilders.Values)
 				sb.ReleaseSheets(sheets);

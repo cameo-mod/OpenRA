@@ -201,6 +201,7 @@ namespace OpenRA.Test
 				Assert.That(live, Has.Member(b.Sheet).And.Member(c.Sheet));
 				Assert.That(pool.ResolvedSprites.Values.All(s => live.Contains(s.Sheet)), "no pooled sprite on a dropped sheet");
 				Assert.That(pool.ResolvedSprites, Has.Count.EqualTo(3));
+				Assert.That(pool.FrameCounts, Has.Count.EqualTo(3), "a source with no pooled sprite left is forgotten");
 
 				// Load 5: a is decoded and packed again; b (the oldest now) goes, c stays.
 				var a2 = LoadFiles(pool, fs, true, "a.shp")[0][0];
