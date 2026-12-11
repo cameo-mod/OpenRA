@@ -35,6 +35,9 @@ namespace OpenRA.Mods.AS.Traits
 		[Desc("Which limited ammo pool should this weapon be assigned to.")]
 		public readonly string AmmoPoolName = "";
 
+		[Desc("Whether a press releases every available charge (true, the default) or only one shot (false).")]
+		public readonly bool ReleaseAllAmmo = true;
+
 		public WeaponInfo WeaponInfo { get; private set; }
 
 		[Desc("Explosion offset relative to actor's position.")]
@@ -60,6 +63,7 @@ namespace OpenRA.Mods.AS.Traits
 
 		int fireDelay;
 		int burst;
+		bool spent;
 		AmmoPool ammoPool;
 		readonly List<(int Delay, Action Action)> delayedActions = [];
 
@@ -95,6 +99,9 @@ namespace OpenRA.Mods.AS.Traits
 
 			if (--fireDelay < 0)
 			{
+				if (!info.ReleaseAllAmmo && spent)
+					return;
+
 				if (ammoPool != null && !ammoPool.TakeAmmo(self, 1))
 					return;
 
@@ -112,6 +119,7 @@ namespace OpenRA.Mods.AS.Traits
 				};
 
 				weapon.Impact(Target.FromPos(self.CenterPosition + localoffset), args);
+				spent = true;
 
 				if (weapon.Report != null && weapon.Report.Length > 0)
 				{
@@ -156,6 +164,7 @@ namespace OpenRA.Mods.AS.Traits
 
 		protected override void TraitEnabled(Actor self)
 		{
+			spent = false;
 			if (info.ResetReloadWhenEnabled)
 			{
 				burst = weapon.Burst;

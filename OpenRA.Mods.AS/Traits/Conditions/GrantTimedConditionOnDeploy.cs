@@ -75,6 +75,15 @@ namespace OpenRA.Mods.AS.Traits
 		public readonly string Voice = "Action";
 
 		public readonly bool ShowSelectionBar = true;
+
+		[Desc("Name of the AmmoPool this cast spends charges from. Empty = not a charged cast.")]
+		public readonly string AmmoPool = "";
+
+		[Desc("Charges needed to cast.")]
+		public readonly int MinAmmo = 1;
+
+		[Desc("When above 0, the cast window = charges in the pool at the press x this value (DeployedTicks is then ignored).")]
+		public readonly int DeployedTicksPerAmmo = 0;
 		public readonly Color ChargingColor = Color.DarkRed;
 		public readonly Color DischargingColor = Color.DarkMagenta;
 
@@ -90,6 +99,7 @@ namespace OpenRA.Mods.AS.Traits
 		readonly bool canTurn;
 		int deployedToken = Actor.InvalidConditionToken;
 		int deployingToken = Actor.InvalidConditionToken;
+		AmmoPool ammoPool;
 
 		[VerifySync]
 		int ticks;
@@ -107,6 +117,7 @@ namespace OpenRA.Mods.AS.Traits
 		protected override void Created(Actor self)
 		{
 			wsbs = self.TraitsImplementing<WithSpriteBody>().Where(w => Info.BodyNames.Contains(w.Info.Name)).ToArray();
+		ammoPool = string.IsNullOrEmpty(Info.AmmoPool) ? null : self.TraitsImplementing<AmmoPool>().FirstOrDefault(a => a.Info.Name == Info.AmmoPool);
 
 			if (Info.StartsFullyCharged)
 			{
@@ -127,7 +138,9 @@ namespace OpenRA.Mods.AS.Traits
 			return new Order("GrantTimedConditionOnDeploy", self, queued);
 		}
 
-		bool IIssueDeployOrder.CanIssueDeployOrder(Actor self, bool queued) { return !IsTraitPaused && !IsTraitDisabled && IsGroupDeployNeeded(self); }
+		bool IIssueDeployOrder.CanIssueDeployOrder(Actor self, bool queued) { return !IsTraitPaused && !IsTraitDisabled && HasEnoughAmmo() && IsGroupDeployNeeded(self); }
+
+		bool HasEnoughAmmo() { return ammoPool == null || ammoPool.CurrentAmmoCount >= Info.MinAmmo; }
 
 		bool IsGroupDeployNeeded(Actor self)
 		{
@@ -171,7 +184,7 @@ namespace OpenRA.Mods.AS.Traits
 			if (IsTraitDisabled || IsTraitPaused)
 				return;
 
-			if (order.OrderString != "GrantTimedConditionOnDeploy" || deployState != TimedDeployState.Ready)
+			if (order.OrderString != "GrantTimedConditionOnDeploy" || deployState != TimedDeployState.Ready || !HasEnoughAmmo())
 				return;
 
 			if (!order.Queued)
@@ -201,6 +214,10 @@ namespace OpenRA.Mods.AS.Traits
 				return;
 
 			deployState = TimedDeployState.Deploying;
+
+			// Charged cast: the window is fixed now, from the charges in the pool at the press.
+			if (ammoPool != null && Info.DeployedTicksPerAmmo > 0)
+				ticks = ammoPool.CurrentAmmoCount * Info.DeployedTicksPerAmmo;
 
 			if (!string.IsNullOrEmpty(Info.DeploySound))
 				Game.Sound.Play(SoundType.World, Info.DeploySound, self.CenterPosition);
@@ -273,6 +290,13 @@ namespace OpenRA.Mods.AS.Traits
 			{
 				if (deployState == TimedDeployState.Charging)
 				{
+					// A charged cast waits for its charges (ReloadAmmoPool) before it is Ready.
+					if (!HasEnoughAmmo())
+					{
+						ticks = 0;
+						return;
+					}
+
 					ticks = Info.DeployedTicks;
 					deployState = TimedDeployState.Ready;
 				}
@@ -282,7 +306,7 @@ namespace OpenRA.Mods.AS.Traits
 		}
 
 		// Ready to take a deploy order now: charged, not paused and not disabled. DeployBotModule (TimedAbility) reads it.
-		public bool Ready => deployState == TimedDeployState.Ready && !IsTraitPaused && !IsTraitDisabled;
+		public bool Ready => deployState == TimedDeployState.Ready && !IsTraitPaused && !IsTraitDisabled && HasEnoughAmmo();
 
 		float ISelectionBar.GetValue()
 		{
