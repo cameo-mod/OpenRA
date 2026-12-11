@@ -281,6 +281,9 @@ namespace OpenRA.Mods.AS.Traits
 			}
 		}
 
+		// Ready to take a deploy order now: charged, not paused and not disabled. DeployBotModule (TimedAbility) reads it.
+		public bool Ready => deployState == TimedDeployState.Ready && !IsTraitPaused && !IsTraitDisabled;
+
 		float ISelectionBar.GetValue()
 		{
 			if (IsTraitDisabled || !Info.ShowSelectionBar || deployState == TimedDeployState.Undeploying)
