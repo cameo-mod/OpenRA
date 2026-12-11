@@ -100,6 +100,8 @@ namespace OpenRA.Mods.AS.Traits
 		int deployedToken = Actor.InvalidConditionToken;
 		int deployingToken = Actor.InvalidConditionToken;
 		AmmoPool ammoPool;
+		// The Active window in ticks, fixed in Deploy. Read only by ISelectionBar.
+		int activeTicks;
 
 		[VerifySync]
 		int ticks;
@@ -117,7 +119,7 @@ namespace OpenRA.Mods.AS.Traits
 		protected override void Created(Actor self)
 		{
 			wsbs = self.TraitsImplementing<WithSpriteBody>().Where(w => Info.BodyNames.Contains(w.Info.Name)).ToArray();
-		ammoPool = string.IsNullOrEmpty(Info.AmmoPool) ? null : self.TraitsImplementing<AmmoPool>().FirstOrDefault(a => a.Info.Name == Info.AmmoPool);
+			ammoPool = string.IsNullOrEmpty(Info.AmmoPool) ? null : self.TraitsImplementing<AmmoPool>().FirstOrDefault(a => a.Info.Name == Info.AmmoPool);
 
 			if (Info.StartsFullyCharged)
 			{
@@ -215,9 +217,9 @@ namespace OpenRA.Mods.AS.Traits
 
 			deployState = TimedDeployState.Deploying;
 
-			// Charged cast: the window is fixed now, from the charges in the pool at the press.
-			if (ammoPool != null && Info.DeployedTicksPerAmmo > 0)
-				ticks = ammoPool.CurrentAmmoCount * Info.DeployedTicksPerAmmo;
+			// The window is fixed now: DeployedTicks, or for a charged cast the charges in the pool at the press x DeployedTicksPerAmmo.
+			activeTicks = ammoPool != null && Info.DeployedTicksPerAmmo > 0 ? ammoPool.CurrentAmmoCount * Info.DeployedTicksPerAmmo : Info.DeployedTicks;
+			ticks = activeTicks;
 
 			if (!string.IsNullOrEmpty(Info.DeploySound))
 				Game.Sound.Play(SoundType.World, Info.DeploySound, self.CenterPosition);
@@ -316,9 +318,15 @@ namespace OpenRA.Mods.AS.Traits
 			if (deployState == TimedDeployState.Deploying || deployState == TimedDeployState.Ready)
 				return 1f;
 
+			// The window is the cooldown while Charging, and the window fixed at the press while Active.
+			// A zero or negative denominator (no cooldown, or a window of 0 charges) shows an empty bar, never NaN or infinity.
+			var total = deployState == TimedDeployState.Charging ? Info.CooldownTicks : activeTicks;
+			if (total <= 0)
+				return 0f;
+
 			return deployState == TimedDeployState.Charging
-				? (float)(Info.CooldownTicks - ticks) / Info.CooldownTicks
-				: (float)ticks / Info.DeployedTicks;
+				? (float)(total - ticks) / total
+				: (float)ticks / total;
 		}
 
 		bool ISelectionBar.DisplayWhenEmpty { get { return !IsTraitDisabled && Info.ShowSelectionBar; } }
