@@ -29,6 +29,13 @@ namespace OpenRA.Graphics
 		readonly IReadOnlyFileSystem fileSystem;
 		readonly SpriteCachePool pool;
 
+		// SPRITE-POOL-KEY-01: the package that shadows the file system (a map's own package), or null.
+		readonly IReadOnlyPackage overlay;
+
+		// Where each reserved file really comes from. Filled on the main thread only; the pool pre-pass,
+		// the decode and every pool key use this one result, so they can never disagree.
+		readonly Dictionary<string, (IReadOnlyPackage Package, string ResolvedName, SpriteSourceId? Id)> sources = new(StringComparer.Ordinal);
+
 		readonly Dictionary<
 			int,
 			(ImmutableArray<int> Frames, MiniYamlNode.SourceLocation Location, AdjustFrame AdjustFrame, bool Premultiplied, object CacheKey)> spriteReservations = [];
@@ -42,7 +49,7 @@ namespace OpenRA.Graphics
 
 		public SpriteCache(
 			IReadOnlyFileSystem fileSystem, ISpriteLoader[] loaders, int bgraSheetSize, int indexedSheetSize,
-			SpriteCachePool pool = null, int bgraSheetMargin = 1, int indexedSheetMargin = 1)
+			SpriteCachePool pool = null, int bgraSheetMargin = 1, int indexedSheetMargin = 1, IReadOnlyPackage overlay = null)
 		{
 			if (pool != null)
 			{
@@ -65,6 +72,7 @@ namespace OpenRA.Graphics
 			this.fileSystem = fileSystem;
 			this.loaders = loaders;
 			this.pool = pool;
+			this.overlay = overlay;
 		}
 
 		public int ReserveSprites(string filename, ImmutableArray<int> frames, MiniYamlNode.SourceLocation location,
@@ -75,9 +83,63 @@ namespace OpenRA.Graphics
 			// Default the cache key to the delegate itself for backwards compatibility. Callers using delegates
 			// that capture state should pass a stable value (e.g. a ValueTuple of the captured fields) so
 			// SpriteCachePool can recognise equivalent reservations across map loads as cache hits.
+			// A key that names another file must not be the bare file name: use SourceIdOf.
 			spriteReservations[token] = (frames, location, adjustFrame, premultiplied, cacheKey ?? (object)adjustFrame);
 			reservationsByFilename.GetOrAdd(filename, _ => []).Add(token);
 			return token;
+		}
+
+		/// <summary>
+		/// SPRITE-POOL-KEY-01: resolves a file the way Map.Open does. The overlay (a map's own package) wins for a
+		/// plain name it contains; otherwise the file system's index answers. This uses Contains, as Map.Open and
+		/// Map.Exists do, not the GetStream form of Map.TryOpen. A file found by neither has no package and no identity:
+		/// it is read through the TryOpen fallback and never enters the cross-map pool.
+		/// The identity is only computed when a pool is in use (an overlay file is read once to hash it).
+		/// Main thread only.
+		/// </summary>
+		(IReadOnlyPackage Package, string ResolvedName, SpriteSourceId? Id) Resolve(string filename)
+		{
+			if (sources.TryGetValue(filename, out var source))
+				return source;
+
+			source = (null, null, null);
+			if (overlay != null && !filename.Contains('|') && overlay.Contains(filename))
+			{
+				SpriteSourceId? id = null;
+				if (pool != null)
+				{
+					using (var stream = overlay.GetStream(filename))
+					{
+						if (stream != null)
+						{
+							var bytes = stream.ReadAllBytes();
+							id = new SpriteSourceId(filename, bytes.Length, CryptoUtil.SHA1Hash(bytes));
+						}
+					}
+				}
+
+				source = (overlay, filename, id);
+			}
+			else if (fileSystem.TryGetPackageContaining(filename, out var package, out var resolvedName))
+				source = (package, resolvedName, pool != null ? new SpriteSourceId(package, resolvedName) : (SpriteSourceId?)null);
+
+			sources[filename] = source;
+			return source;
+		}
+
+		/// <summary>
+		/// SPRITE-POOL-KEY-01: a stable cache key for "this other file" (for example a mask applied by an AdjustFrame
+		/// delegate). Never pass the bare file name as a cache key: two maps can ship different files under one name.
+		/// With a pool: the file's source identity, or an <see cref="UnpooledSpriteKey"/> when it has none (the
+		/// reservation then bypasses the pool). Without a pool: the file name (one load, one file system).
+		/// </summary>
+		public object SourceIdOf(string filename)
+		{
+			if (pool == null)
+				return filename;
+
+			var id = Resolve(filename).Id;
+			return id.HasValue ? id.Value : new UnpooledSpriteKey(filename);
 		}
 
 		static ISpriteFrame[] GetFrames(IReadOnlyFileSystem fileSystem, string filename, ISpriteLoader[] loaders)
@@ -110,6 +172,11 @@ namespace OpenRA.Graphics
 			var cacheHits = 0;
 			var cacheMisses = 0;
 
+			// Resolve each filename to its source on the main thread before anything else.
+			// fileIndex is a Cache<> backed by a plain Dictionary — not safe for concurrent writes.
+			foreach (var filename in reservationsByFilename.Keys)
+				Resolve(filename);
+
 			// Pre-pass: if a shared pool is in use, identify files whose every needed sprite is already
 			// resolved in the pool, serve them directly, and remove them from the work list so Phase A
 			// skips re-opening them.
@@ -118,7 +185,8 @@ namespace OpenRA.Graphics
 				var fullyCachedFilenames = new List<string>();
 				foreach (var (filename, tokens) in reservationsByFilename)
 				{
-					if (!pool.FrameCounts.TryGetValue(filename, out var frameCount))
+					var id = sources[filename].Id;
+					if (!id.HasValue || !pool.FrameCounts.TryGetValue(id.Value, out var frameCount))
 						continue;
 
 					var allCached = true;
@@ -127,10 +195,16 @@ namespace OpenRA.Graphics
 						if (!spriteReservations.TryGetValue(token, out var rs))
 							continue;
 
+						if (rs.CacheKey is UnpooledSpriteKey)
+						{
+							allCached = false;
+							break;
+						}
+
 						var frames = rs.Frames.IsDefaultOrEmpty ? Enumerable.Range(0, frameCount) : (IEnumerable<int>)rs.Frames;
 						foreach (var i in frames)
 						{
-							if (!pool.ResolvedSprites.ContainsKey((filename, i, rs.Premultiplied, rs.CacheKey)))
+							if (!pool.ResolvedSprites.ContainsKey((id.Value, i, rs.Premultiplied, rs.CacheKey)))
 							{
 								allCached = false;
 								break;
@@ -148,7 +222,8 @@ namespace OpenRA.Graphics
 				foreach (var filename in fullyCachedFilenames)
 				{
 					var tokens = reservationsByFilename[filename];
-					var frameCount = pool.FrameCounts[filename];
+					var id = sources[filename].Id.Value;
+					var frameCount = pool.FrameCounts[id];
 					foreach (var token in tokens)
 					{
 						if (!spriteReservations.TryGetValue(token, out var rs))
@@ -159,7 +234,7 @@ namespace OpenRA.Graphics
 
 						var frames = rs.Frames.IsDefaultOrEmpty ? Enumerable.Range(0, frameCount) : (IEnumerable<int>)rs.Frames;
 						foreach (var i in frames)
-							resolved[i] = pool.ResolvedSprites[(filename, i, rs.Premultiplied, rs.CacheKey)];
+							resolved[i] = pool.ResolvedSprites[(id, i, rs.Premultiplied, rs.CacheKey)];
 
 						cacheHits++;
 					}
@@ -170,27 +245,29 @@ namespace OpenRA.Graphics
 
 			var fileCount = reservationsByFilename.Count;
 
-			// Resolve each filename to its package on the main thread before going parallel.
-			// fileIndex is a Cache<> backed by a plain Dictionary — not safe for concurrent writes.
-			var filePackages = new Dictionary<string, (IReadOnlyPackage Package, string ResolvedName)>(fileCount);
-			foreach (var filename in reservationsByFilename.Keys)
-				if (fileSystem.TryGetPackageContaining(filename, out var pkg, out var pkgResolvedName))
-					filePackages[filename] = (pkg, pkgResolvedName);
-
 			// Deterministic wave order: insertion order of reservationsByFilename.
 			var orderedFilenames = reservationsByFilename.Keys.ToList();
 
 			var packageLocks = new ConcurrentDictionary<IReadOnlyPackage, object>();
 
-			// When borrowing shared builders, use the pool's resolved-sprite cache as our dedup map so
-			// new sprites we pack become available for future loads. With no pool, fall back to a local map.
-			// Spans all waves so sprites shared between files in different waves still deduplicate.
-			var spriteCache = pool != null
-				? pool.ResolvedSprites
-				: new Dictionary<(string, int, bool, object), Sprite>(fileCount);
+			// Sprites with a source identity deduplicate through the pool's resolved-sprite cache, so new sprites
+			// we pack become available for future loads. Everything else (no pool, a file with no identity, a
+			// reservation with an UnpooledSpriteKey) deduplicates through a map that lives for this load only.
+			// Both span all waves so sprites shared between files in different waves still deduplicate.
+			var localSprites = new Dictionary<(string, int, bool, object), Sprite>(pool != null ? 0 : fileCount);
 
 			var sessionStarted = false;
 			var spritesPacked = 0;
+			var overlayFiles = 0;
+			var filesWithoutIdentity = 0;
+			foreach (var filename in orderedFilenames)
+			{
+				var source = sources[filename];
+				if (source.Package == null)
+					filesWithoutIdentity++;
+				else if (ReferenceEquals(source.Package, overlay))
+					overlayFiles++;
+			}
 
 			// Load in bounded waves: decode, resolve and pack MaxFilesPerWave files at a time so the
 			// decoded frame corpus (the dominant transient allocation during loading) stays a small
@@ -202,19 +279,20 @@ namespace OpenRA.Graphics
 				// Phase A1: parallel I/O + decode for this wave only.
 				// Per-package locks serialise access to non-thread-safe packages (ZipFile, MixFile) while
 				// allowing files from different packages to be read and decoded in parallel.
+				// The overlay package is locked like any other package (it is keyed by its instance).
 				var fileFrames = new ConcurrentDictionary<string, ISpriteFrame[]>(StringComparer.Ordinal);
 
 				using (new Support.PerfTimer($"LoadReservations.LoadFrames (wave files {waveStart + 1}-{waveEnd} of {orderedFilenames.Count}, parallel)"))
 				{
 					// Run Phase A1 on background threads so the main thread can keep the loading screen animated.
+					// sources is only read here (every file of the wave was resolved above).
 					var phase1 = Task.Run(() =>
 						Parallel.For(waveStart, waveEnd, i =>
 						{
 							var filename = orderedFilenames[i];
-							if (!filePackages.TryGetValue(filename, out var packageInfo))
+							var (package, resolvedName, _) = sources[filename];
+							if (package == null)
 								return;
-
-							var (package, resolvedName) = packageInfo;
 
 							var lockObj = packageLocks.GetOrAdd(package, _ => new object());
 							Stream stream;
@@ -239,11 +317,12 @@ namespace OpenRA.Graphics
 
 					// Redraw periodically so the window doesn't go black while Phase A1 runs on background threads.
 					while (!phase1.Wait(2000))
-						modData.LoadScreen?.Display();
+						modData?.LoadScreen?.Display();
 				}
 
 				var pendingResolve = new List<(
 					string Filename,
+					SpriteSourceId? PoolSource,
 					int FrameIndex,
 					bool Premultiplied,
 					object CacheKey,
@@ -255,15 +334,21 @@ namespace OpenRA.Graphics
 				{
 					var filename = orderedFilenames[i];
 					var tokens = reservationsByFilename[filename];
+					var source = sources[filename];
 
 					// Fall back to the full TryOpen search for any file the parallel pass didn't decode.
 					// TryGetPackageContaining only searches the fileIndex; TryOpen has an additional
 					// fallback that scans all mounted packages, which can find files that weren't indexed.
+					// Frames read this way did not come from the resolved source, so they never enter the pool.
+					var sourceId = source.Id;
 					if (!fileFrames.TryGetValue(filename, out var loadedFrames))
+					{
 						loadedFrames = GetFrames(fileSystem, filename, loaders);
+						sourceId = null;
+					}
 
-					if (pool != null && loadedFrames != null)
-						pool.FrameCounts[filename] = loadedFrames.Length;
+					if (pool != null && sourceId.HasValue && loadedFrames != null)
+						pool.FrameCounts[sourceId.Value] = loadedFrames.Length;
 
 					foreach (var token in tokens)
 					{
@@ -281,13 +366,16 @@ namespace OpenRA.Graphics
 								var frames = rs.Frames != null ? rs.Frames : Enumerable.Range(0, loadedFrames.Length);
 								var total = rs.Frames != null ? rs.Frames.Length : loadedFrames.Length;
 
+								// Only a file with a source identity, reserved with a poolable key, goes through the pool.
+								var poolSource = pool != null && rs.CacheKey is not UnpooledSpriteKey ? sourceId : null;
+
 								var j = 0;
 								foreach (var i2 in frames)
 								{
 									var frame = loadedFrames[i2];
 									if (rs.AdjustFrame != null)
 										frame = rs.AdjustFrame(frame, j++, total);
-									pendingResolve.Add((filename, i2, rs.Premultiplied, rs.CacheKey, frame, resolved));
+									pendingResolve.Add((filename, poolSource, i2, rs.Premultiplied, rs.CacheKey, frame, resolved));
 								}
 							}
 							else
@@ -318,19 +406,21 @@ namespace OpenRA.Graphics
 						sessionStarted = true;
 					}
 
-					foreach (var (filename, frameIndex, premultiplied, cacheKey, frame, spritesForToken) in orderedPendingResolve)
+					foreach (var (filename, poolSource, frameIndex, premultiplied, cacheKey, frame, spritesForToken) in orderedPendingResolve)
 					{
+						Sprite Pack()
+						{
+							var sheetBuilder = SheetBuilders[SheetBuilder.FrameTypeToSheetType(frame.Type)];
+							return sheetBuilder.Add(frame, premultiplied);
+						}
+
 						// Premultiplied and non-premultiplied sprites must be cached separately
 						// to cover the case where the same image is requested in both versions.
-						spritesForToken[frameIndex] = spriteCache.GetOrAdd(
-							(filename, frameIndex, premultiplied, cacheKey),
-							_ =>
-							{
-								var sheetBuilder = SheetBuilders[SheetBuilder.FrameTypeToSheetType(frame.Type)];
-								return sheetBuilder.Add(frame, premultiplied);
-							});
+						spritesForToken[frameIndex] = poolSource.HasValue
+							? pool.ResolvedSprites.GetOrAdd((poolSource.Value, frameIndex, premultiplied, cacheKey), _ => Pack())
+							: localSprites.GetOrAdd((filename, frameIndex, premultiplied, cacheKey), _ => Pack());
 
-						modData.LoadScreen?.Display();
+						modData?.LoadScreen?.Display();
 					}
 				}
 
@@ -344,6 +434,8 @@ namespace OpenRA.Graphics
 			spriteReservations.TrimExcess();
 			reservationsByFilename.Clear();
 			reservationsByFilename.TrimExcess();
+			sources.Clear();
+			sources.TrimExcess();
 
 			long totalBytes = 0;
 			var sheetCount = 0;
@@ -357,7 +449,8 @@ namespace OpenRA.Graphics
 				}
 			}
 
-			Log.Write("perf", $"LoadReservations: hits={cacheHits} misses={cacheMisses} packed={spritesPacked}, {sheetCount} resident sheets, {totalBytes / (1024 * 1024)} MiB total");
+			Log.Write("perf", $"LoadReservations: hits={cacheHits} misses={cacheMisses} packed={spritesPacked}, {sheetCount} resident sheets, " +
+				$"{totalBytes / (1024 * 1024)} MiB total, overlay files={overlayFiles}, files without identity={filesWithoutIdentity}");
 		}
 
 		public Sprite[] ResolveSprites(int token)
