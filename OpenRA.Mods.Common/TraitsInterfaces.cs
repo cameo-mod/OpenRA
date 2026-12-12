@@ -711,6 +711,8 @@ namespace OpenRA.Mods.Common.Traits
 		/// <summary>
 		/// Found the base on exactly <see cref="BotMcvPlan.Cell"/>. Acted on: after the <see cref="BotMcvPlan.Via"/> waypoints the
 		/// manager moves there and deploys, recording an open plan (an off-map or illegal cell is Rejected, nothing is ordered).
+		/// The cell is where the MCV stands when it deploys (as the search's move target); the yard's top-left is that cell plus the
+		/// MCV's Transforms offset.
 		/// </summary>
 		DeployHere,
 
