@@ -13,6 +13,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
+using System.Text;
 using NUnit.Framework;
 using OpenRA.FileSystem;
 
@@ -24,6 +25,54 @@ namespace OpenRA.Test
 		// The UID of the fixture below: SHA-1 of map.bin's bytes followed by map.yaml's bytes (Map.ComputeUID, format 11, no map.png).
 		// Changing the UID rule must change this value together with MapIndex.SchemaVersion (plan section 4.2).
 		const string GoldenUid = "dc6f99921c6d90d2e9df593d3803354eb99b15c7";
+
+		// N2 (Sonnet review of 60132ab8f5): ComputeUID hashes the package's files in the order Contents lists them, and a folder lists its files in whatever
+		// order the OS returns. This package fixes the order (map.bin, then map.yaml: the order the golden value was computed in).
+		sealed class FixedOrderPackage : IReadOnlyPackage
+		{
+			readonly List<string> order = new();
+			readonly Dictionary<string, byte[]> files = new();
+
+			public FixedOrderPackage(params (string Name, byte[] Bytes)[] items)
+			{
+				foreach (var item in items)
+				{
+					order.Add(item.Name);
+					files[item.Name] = item.Bytes;
+				}
+			}
+
+			public string Name => "fixed-order";
+			public IEnumerable<string> Contents => order;
+			public Stream GetStream(string filename) => new MemoryStream(files[filename], writable: false);
+			public bool Contains(string filename) => files.ContainsKey(filename);
+			public IReadOnlyPackage OpenPackage(string filename, OpenRA.FileSystem.FileSystem context) => throw new NotSupportedException();
+			public void Dispose() { }
+		}
+
+		// N1 (Sonnet, plan 4.7): the index file keeps the entries seen in the run that wrote it. A map removed from the mods drops out at the flush;
+		// a map added is written; a kept map is a hit in the next run without hashing.
+		[Test]
+		public void L_AMapNotSeenThisRunIsPrunedAtTheFlushAndANewOneIsAdded()
+		{
+			var path = Path.Combine(dir, "index.bin");
+
+			var first = MapIndex.Load(path);
+			first.ResolveUid("a", "sig-a", 0, () => "uid-a");
+			first.ResolveUid("b", "sig-b", 0, () => "uid-b");
+			Assert.That(first.Save(path), Is.True);
+
+			// Map b was removed from the mods; map c is new; map a is kept.
+			var second = MapIndex.Load(path);
+			Assert.That(second.ResolveUid("a", "sig-a", 0, () => throw new InvalidOperationException("a must be a hit")), Is.EqualTo("uid-a"));
+			Assert.That(second.ResolveUid("c", "sig-c", 0, () => "uid-c"), Is.EqualTo("uid-c"));
+			Assert.That(second.Save(path), Is.True);
+
+			var third = MapIndex.Load(path);
+			Assert.That(third.ResolveUid("a", "sig-a", 0, () => throw new InvalidOperationException("a must be a hit")), Is.EqualTo("uid-a"));
+			Assert.That(third.ResolveUid("c", "sig-c", 0, () => throw new InvalidOperationException("c must be a hit")), Is.EqualTo("uid-c"));
+			Assert.That(third.ResolveUid("b", "sig-b", 0, () => "uid-b-again"), Is.EqualTo("uid-b-again"), "b was pruned at the flush, so it is hashed again");
+		}
 
 		string dir;
 
@@ -161,12 +210,11 @@ namespace OpenRA.Test
 		[Test]
 		public void H_GoldenUidRuleIsPinned()
 		{
-			var fixture = Path.Combine(dir, "fixture");
-			Directory.CreateDirectory(fixture);
-			File.WriteAllText(Path.Combine(fixture, "map.bin"), "fixture-bin-v1");
-			File.WriteAllText(Path.Combine(fixture, "map.yaml"), "MapFormat: 11\n");
+			var fixture = new FixedOrderPackage(
+				("map.bin", System.Text.Encoding.UTF8.GetBytes("fixture-bin-v1")),
+				("map.yaml", System.Text.Encoding.UTF8.GetBytes("MapFormat: 11\n")));
 
-			Assert.That(Map.ComputeUID(new Folder(fixture)), Is.EqualTo(GoldenUid));
+			Assert.That(Map.ComputeUID(fixture), Is.EqualTo(GoldenUid));
 		}
 
 		// Plan 4.1 at the UID level: the index gives the same UID as a fresh hash, cold, warm, and after an edit.

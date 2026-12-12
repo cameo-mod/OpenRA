@@ -52,6 +52,7 @@ namespace OpenRA
 		/// <summary>
 		/// DEV verify mode (MAPCACHE-INDEX-01 section 6): every trusted entry is also hashed and compared. Debug builds only, and only when the
 		/// environment variable OPENRA_MAP_INDEX_VERIFY is "1". Release builds have it off, always.
+		/// The verify evidence comes from a Debug build of the engine with that variable set; a Release build has no verify mode to report.
 		/// </summary>
 		public static bool VerifyAll =
 #if DEBUG
