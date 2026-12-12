@@ -1117,6 +1117,9 @@ namespace OpenRA.Server
 
 						GameSave = new GameSave(savePath);
 						LobbyInfo.GlobalSettings = GameSave.GlobalSettings;
+
+						// GAME-UID-FIX-01: a loaded save starts a new game, so it gets its own uid
+						LobbyInfo.GlobalSettings.NewGameUid();
 						LobbyInfo.Slots = GameSave.Slots;
 
 						// Reassign clients to slots
@@ -1417,6 +1420,8 @@ namespace OpenRA.Server
 				if (recorder != null)
 					recorder.Metadata = new ReplayMetadata(gameInfo);
 
+				// GAME-UID-FIX-01: fresh uid per game, set before the lobby sync below
+				LobbyInfo.GlobalSettings.NewGameUid();
 				SyncLobbyInfo();
 
 				var gameSpeeds = Game.ModData.GetOrCreate<GameSpeeds>();

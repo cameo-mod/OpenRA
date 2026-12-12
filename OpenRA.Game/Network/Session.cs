@@ -227,6 +227,12 @@ namespace OpenRA.Network
 			[FieldLoader.Ignore]
 			public Dictionary<string, LobbyOptionState> LobbyOptions = [];
 
+			// GAME-UID-FIX-01: each game gets its own uid, assigned at every game start
+			// (StartGame, RestartGame, LoadGameSave) before the lobby is synced to clients.
+			// The uid is identity metadata for logs only: the simulation never reads it
+			// and it is not part of World.SyncHash.
+			public void NewGameUid() => GameUid = Guid.NewGuid().ToString();
+
 			public static Global Deserialize(MiniYaml data)
 			{
 				var gs = FieldLoader.Load<Global>(data);
