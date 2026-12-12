@@ -1,0 +1,154 @@
+#region Copyright & License Information
+/*
+ * Copyright (c) OpenRA Developers and Contributors
+ * This file is part of OpenRA, which is free software. It is made
+ * available to you under the terms of the GNU General Public License
+ * as published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version. For more
+ * information, see COPYING.
+ */
+#endregion
+
+using System;
+using System.IO;
+using System.Security.Cryptography;
+using NUnit.Framework;
+using OpenRA.FileSystem;
+
+namespace OpenRA.Test
+{
+	[TestFixture]
+	public sealed class MapIndexTest
+	{
+		string dir;
+
+		[SetUp]
+		public void SetUp()
+		{
+			dir = Path.Combine(Path.GetTempPath(), "cameo-mapindex-test-" + Guid.NewGuid().ToString("N"));
+			Directory.CreateDirectory(dir);
+		}
+
+		[TearDown]
+		public void TearDown()
+		{
+			if (Directory.Exists(dir))
+				Directory.Delete(dir, true);
+		}
+
+		// An old, non-racy hash time: the entry's inputs were modified long before the UID was computed.
+		static readonly long OldMtime = DateTime.UtcNow.AddDays(-30).Ticks;
+
+		[Test]
+		public void A_SavedEntryIsAHitInANewRunAndTheHashIsNotCalled()
+		{
+			var path = Path.Combine(dir, "maps.index");
+			var first = MapIndex.Load(path);
+			Assert.That(first.ResolveUid("mapA", "sig-1", OldMtime, () => "uid-1"), Is.EqualTo("uid-1"));
+			Assert.That(first.Save(path), Is.True);
+
+			var second = MapIndex.Load(path);
+			var calls = 0;
+			Assert.That(second.ResolveUid("mapA", "sig-1", OldMtime, () => { calls++; return "uid-x"; }), Is.EqualTo("uid-1"));
+			Assert.That(calls, Is.EqualTo(0), "a warm index does not hash");
+			Assert.That(second.Hits, Is.EqualTo(1));
+		}
+
+		[Test]
+		public void B_AChangedSignatureRehashesOnlyThatEntry()
+		{
+			var path = Path.Combine(dir, "maps.index");
+			var first = MapIndex.Load(path);
+			first.ResolveUid("mapA", "sig-1", OldMtime, () => "uid-1");
+			first.ResolveUid("mapB", "sig-b", OldMtime, () => "uid-b");
+			first.Save(path);
+
+			var second = MapIndex.Load(path);
+			var calls = 0;
+			Assert.That(second.ResolveUid("mapA", "sig-2", OldMtime, () => { calls++; return "uid-2"; }), Is.EqualTo("uid-2"));
+			Assert.That(second.ResolveUid("mapB", "sig-b", OldMtime, () => { calls++; return "uid-z"; }), Is.EqualTo("uid-b"));
+			Assert.That(calls, Is.EqualTo(1), "only the changed map is hashed");
+		}
+
+		[Test]
+		public void C_ARacyEntryIsNeverTrusted()
+		{
+			var path = Path.Combine(dir, "maps.index");
+			var first = MapIndex.Load(path);
+			// Modified "now": within the racy window of the moment it is hashed.
+			first.ResolveUid("mapA", "sig-1", DateTime.UtcNow.Ticks, () => "uid-1");
+			first.Save(path);
+
+			var second = MapIndex.Load(path);
+			var calls = 0;
+			second.ResolveUid("mapA", "sig-1", DateTime.UtcNow.Ticks, () => { calls++; return "uid-1"; });
+			Assert.That(calls, Is.EqualTo(1), "a racy entry is rehashed");
+		}
+
+		[Test]
+		public void D_ACorruptFileIsDiscardedAndNothingThrows()
+		{
+			var path = Path.Combine(dir, "maps.index");
+			var first = MapIndex.Load(path);
+			first.ResolveUid("mapA", "sig-1", OldMtime, () => "uid-1");
+			first.Save(path);
+
+			var bytes = File.ReadAllBytes(path);
+			bytes[bytes.Length / 2] ^= 0xFF; // flip a byte: the checksum no longer matches
+			File.WriteAllBytes(path, bytes);
+
+			var index = MapIndex.Load(path);
+			Assert.That(index.Discarded, Is.True);
+			Assert.That(index.ResolveUid("mapA", "sig-1", OldMtime, () => "uid-1"), Is.EqualTo("uid-1"));
+		}
+
+		[Test]
+		public void E_ASchemaMismatchDiscardsTheWholeIndex()
+		{
+			var path = Path.Combine(dir, "maps.index");
+			var first = MapIndex.Load(path);
+			first.ResolveUid("mapA", "sig-1", OldMtime, () => "uid-1");
+			first.Save(path);
+
+			// Rewrite the schema field and recompute the trailing checksum, so only the schema check can reject it.
+			var bytes = File.ReadAllBytes(path);
+			var body = new byte[bytes.Length - 32];
+			Array.Copy(bytes, body, body.Length);
+			BitConverter.GetBytes(MapIndex.SchemaVersion + 1).CopyTo(body, 4);
+			var rewritten = new byte[body.Length + 32];
+			Array.Copy(body, rewritten, body.Length);
+			Array.Copy(SHA256.HashData(body), 0, rewritten, body.Length, 32);
+			File.WriteAllBytes(path, rewritten);
+
+			var index = MapIndex.Load(path);
+			Assert.That(index.Discarded, Is.True, "schema mismatch = full rebuild");
+		}
+
+		[Test]
+		public void F_AnEntryThatCannotBeCheckedIsAlwaysHashed()
+		{
+			var index = MapIndex.Load(Path.Combine(dir, "missing.index"));
+			var calls = 0;
+			index.ResolveUid("zipish", null, OldMtime, () => { calls++; return "u"; });
+			index.ResolveUid("zipish", null, OldMtime, () => { calls++; return "u"; });
+			Assert.That(calls, Is.EqualTo(2));
+		}
+
+		[Test]
+		public void G_FolderSignatureChangesWhenAFileInsideChangesEvenIfTheFolderDoesNot()
+		{
+			var folder = new Folder(dir);
+			var mapDir = Path.Combine(dir, "mapA");
+			Directory.CreateDirectory(mapDir);
+			File.WriteAllText(Path.Combine(mapDir, "map.yaml"), "a");
+			File.WriteAllText(Path.Combine(mapDir, "map.bin"), "b");
+
+			var before = MapIndex.SignatureOf(folder, "mapA", out _);
+			Assert.That(before, Is.Not.Null);
+
+			File.WriteAllText(Path.Combine(mapDir, "map.yaml"), "changed length");
+			var after = MapIndex.SignatureOf(folder, "mapA", out _);
+			Assert.That(after, Is.Not.EqualTo(before));
+		}
+	}
+}
