@@ -10,6 +10,7 @@
 #endregion
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using NUnit.Framework;
@@ -20,6 +21,10 @@ namespace OpenRA.Test
 	[TestFixture]
 	public sealed class MapIndexTest
 	{
+		// The UID of the fixture below: SHA-1 of map.bin's bytes followed by map.yaml's bytes (Map.ComputeUID, format 11, no map.png).
+		// Changing the UID rule must change this value together with MapIndex.SchemaVersion (plan section 4.2).
+		const string GoldenUid = "dc6f99921c6d90d2e9df593d3803354eb99b15c7";
+
 		string dir;
 
 		[SetUp]
@@ -32,6 +37,7 @@ namespace OpenRA.Test
 		[TearDown]
 		public void TearDown()
 		{
+			MapIndex.VerifyAll = false;
 			if (Directory.Exists(dir))
 				Directory.Delete(dir, true);
 		}
@@ -149,6 +155,92 @@ namespace OpenRA.Test
 			File.WriteAllText(Path.Combine(mapDir, "map.yaml"), "changed length");
 			var after = MapIndex.SignatureOf(folder, "mapA", out _);
 			Assert.That(after, Is.Not.EqualTo(before));
+		}
+
+		// Plan 4.2: the UID rule itself is pinned, so a change to Map.ComputeUID's inputs or hash fails here until the schema and this value move together.
+		[Test]
+		public void H_GoldenUidRuleIsPinned()
+		{
+			var fixture = Path.Combine(dir, "fixture");
+			Directory.CreateDirectory(fixture);
+			File.WriteAllText(Path.Combine(fixture, "map.bin"), "fixture-bin-v1");
+			File.WriteAllText(Path.Combine(fixture, "map.yaml"), "MapFormat: 11\n");
+
+			Assert.That(Map.ComputeUID(new Folder(fixture)), Is.EqualTo(GoldenUid));
+		}
+
+		// Plan 4.1 at the UID level: the index gives the same UID as a fresh hash, cold, warm, and after an edit.
+		// The full metadata comparison (plan 4.1 in full) needs a mod environment and is not in this test.
+		[Test]
+		public void I_IndexedUidAgreesWithAFreshHashColdWarmAndAfterAnEdit()
+		{
+			var folder = new Folder(dir);
+			var mapDir = Path.Combine(dir, "mapA");
+			Directory.CreateDirectory(mapDir);
+			File.WriteAllText(Path.Combine(mapDir, "map.bin"), "fixture-bin-v1");
+			File.WriteAllText(Path.Combine(mapDir, "map.yaml"), "MapFormat: 11\n");
+			File.SetLastWriteTimeUtc(Path.Combine(mapDir, "map.bin"), DateTime.UtcNow.AddDays(-30));
+			File.SetLastWriteTimeUtc(Path.Combine(mapDir, "map.yaml"), DateTime.UtcNow.AddDays(-30));
+
+			var path = Path.Combine(dir, "maps.index");
+			var fresh = Map.ComputeUID(new Folder(mapDir));
+			Assert.That(fresh, Is.EqualTo(GoldenUid));
+
+			string Resolve(MapIndex index, out int calls)
+			{
+				var n = 0;
+				var sig = MapIndex.SignatureOf(folder, "mapA", out var newest);
+				var uid = index.ResolveUid(Path.Combine(dir, "mapA"), sig, newest, () => { n++; return Map.ComputeUID(new Folder(mapDir)); });
+				calls = n;
+				return uid;
+			}
+
+			var cold = MapIndex.Load(path);
+			Assert.That(Resolve(cold, out var coldCalls), Is.EqualTo(fresh));
+			Assert.That(coldCalls, Is.EqualTo(1));
+			Assert.That(cold.Save(path), Is.True);
+
+			var warm = MapIndex.Load(path);
+			Assert.That(Resolve(warm, out var warmCalls), Is.EqualTo(fresh));
+			Assert.That(warmCalls, Is.EqualTo(0), "warm: no hash");
+
+			File.WriteAllText(Path.Combine(mapDir, "map.bin"), "fixture-bin-v2");
+			var edited = MapIndex.Load(path);
+			var editedFresh = Map.ComputeUID(new Folder(mapDir));
+			Assert.That(editedFresh, Is.Not.EqualTo(fresh));
+			Assert.That(Resolve(edited, out var editedCalls), Is.EqualTo(editedFresh));
+			Assert.That(editedCalls, Is.EqualTo(1), "after an edit: rehashed, and equal to a fresh hash");
+		}
+
+		// Plan 6 (DEV verify mode): a stale stored UID is caught, counted, and corrected; the fresh UID is returned.
+		[Test]
+		public void J_VerifyModeCountsAndCorrectsAStaleEntry()
+		{
+			var path = Path.Combine(dir, "maps.index");
+			var first = MapIndex.Load(path);
+			first.ResolveUid("mapA", "sig-1", OldMtime, () => "stale");
+			first.Save(path);
+
+			MapIndex.VerifyAll = true;
+			var second = MapIndex.Load(path);
+			Assert.That(second.ResolveUid("mapA", "sig-1", OldMtime, () => "fresh"), Is.EqualTo("fresh"));
+			Assert.That(second.VerifyMismatches, Is.EqualTo(1));
+		}
+
+		// Plan 4.8: an index that cannot be written is reported once and never thrown out of Save.
+		[Test]
+		public void K_AnUnwritableIndexIsReportedAndNothingThrows()
+		{
+			var path = Path.Combine(dir, "maps.index");
+			// A directory where the tmp file must go makes the write fail (the same failure as a read-only support directory).
+			Directory.CreateDirectory(path + ".tmp");
+
+			var index = MapIndex.Load(path);
+			index.ResolveUid("mapA", "sig-1", OldMtime, () => "uid-1");
+
+			var logged = new List<string>();
+			Assert.That(index.Save(path, logged.Add), Is.False);
+			Assert.That(logged.Count, Is.EqualTo(1));
 		}
 	}
 }

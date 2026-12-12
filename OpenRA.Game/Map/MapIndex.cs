@@ -46,6 +46,20 @@ namespace OpenRA
 		/// <summary>True when an existing file was found but discarded (bad magic, schema, length, checksum or parse error).</summary>
 		public bool Discarded { get; private set; }
 
+		/// <summary>Entries whose stored UID disagreed with a fresh hash in verify mode (each one is corrected, never trusted).</summary>
+		public int VerifyMismatches { get; private set; }
+
+		/// <summary>
+		/// DEV verify mode (MAPCACHE-INDEX-01 section 6): every trusted entry is also hashed and compared. Debug builds only, and only when the
+		/// environment variable OPENRA_MAP_INDEX_VERIFY is "1". Release builds have it off, always.
+		/// </summary>
+		public static bool VerifyAll =
+#if DEBUG
+			Environment.GetEnvironmentVariable("OPENRA_MAP_INDEX_VERIFY") == "1";
+#else
+			false;
+#endif
+
 		public static MapIndex Load(string path)
 		{
 			var index = new MapIndex();
@@ -101,7 +115,8 @@ namespace OpenRA
 				return computeUid();
 
 			seen.Add(key);
-			if (entries.TryGetValue(key, out var entry) && entry.Signature == signature && !Racy(entry.NewestMtimeTicks, entry.HashedAtTicks))
+			var known = entries.TryGetValue(key, out var entry) && entry.Signature == signature && !Racy(entry.NewestMtimeTicks, entry.HashedAtTicks);
+			if (known && !VerifyAll)
 			{
 				Hits++;
 				return entry.Uid;
@@ -110,6 +125,8 @@ namespace OpenRA
 			var hashedAt = DateTime.UtcNow.Ticks;
 			var uid = computeUid();
 			Misses++;
+			if (known && uid != entry.Uid)
+				VerifyMismatches++;
 			entries[key] = new Entry(signature, uid, newestMtimeTicks, hashedAt);
 			dirty = true;
 			return uid;

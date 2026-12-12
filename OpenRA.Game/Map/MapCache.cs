@@ -82,6 +82,9 @@ namespace OpenRA
 				tracker.UpdateMaps(this);
 		}
 
+		// MAPCACHE-INDEX-01: the index of this session. Set by LoadMaps; runtime LoadMap updates it in memory; written at Dispose (never during a game).
+		MapIndex runtimeIndex;
+
 		public void LoadMaps(ModData modData)
 		{
 			// Utility mod that does not support maps
@@ -134,6 +137,7 @@ namespace OpenRA
 				foreach (var map in kv.Key.Contents)
 					LoadMapInternal(map, kv.Key, kv.Value, null, gridType, modDataRules, mapIndex);
 
+			runtimeIndex = mapIndex;
 			mapIndex.Save(MapIndex.PathFor(manifest.Id), msg => Log.Write("debug", msg));
 			Log.Write("debug", $"Map index: {mapIndex.Hits} maps from the index, {mapIndex.Misses} hashed (discarded file: {mapIndex.Discarded})");
 
@@ -143,7 +147,7 @@ namespace OpenRA
 
 		public void LoadMap(string map, IReadOnlyPackage package, MapClassification classification, string oldMap)
 		{
-			LoadMapInternal(map, package, classification, oldMap);
+			LoadMapInternal(map, package, classification, oldMap, index: runtimeIndex);
 		}
 
 		void LoadMapInternal(string map, IReadOnlyPackage package, MapClassification classification, string oldMap,
@@ -498,6 +502,9 @@ namespace OpenRA
 
 		public void Dispose()
 		{
+			// MAPCACHE-INDEX-01: write the session's index (runtime map changes included). Never during a game; nothing here runs per tick.
+			runtimeIndex?.Save(MapIndex.PathFor(manifest.Id), msg => Log.Write("debug", msg));
+
 			if (previewLoaderThread == null)
 			{
 				sheetBuilder.Dispose();
