@@ -9,6 +9,8 @@
  */
 #endregion
 
+using System;
+using System.Collections.Generic;
 using System.Linq;
 using NUnit.Framework;
 using OpenRA.Traits;
@@ -75,6 +77,41 @@ namespace OpenRA.Test
 			Assert.That(Player.BotNumberIn(seats, "hard", 3), Is.EqualTo(2));
 			Assert.That(Player.BotNumberIn(seats, "easy", 2), Is.EqualTo(1));
 			Assert.That(Player.BotNumberIn(seats, "easy", 4), Is.EqualTo(2));
+		}
+
+		// Stand-in for the Player.ResolvedPlayerName resolver: the same numbering rule, over a seat list that fills in later.
+		static (string Name, bool Settled) ResolveSeat(List<string> seats, int seatIndex)
+		{
+			var number = Player.BotNumberIn(seats.ToArray(), "hard", seatIndex);
+			return number > 0 ? ($"Hard AI {number}", true) : ("Multi" + seatIndex, false);
+		}
+
+		[TestCase(TestName = "A bot name read before World.Players is set is not cached, and later reads give 1 to N")]
+		public void BotNameReadEarlyIsNotCachedAndLaterReadsNumberFromOne()
+		{
+			var seats = new List<string>();
+			string early = null;
+
+			// Read before World.Players holds the seat: raw name, nothing cached.
+			var earlyName = Player.ReadCachedName(ref early, () => ResolveSeat(seats, 0));
+			Assert.That(earlyName, Is.EqualTo("Multi0"));
+			Assert.That(early, Is.Null);
+
+			// World.Players now holds twelve hard bots. Each seat's first read after this numbers it 1 to 12.
+			seats.AddRange(Enumerable.Repeat("hard", 12));
+			var caches = new string[12];
+			for (var i = 0; i < caches.Length; i++)
+			{
+				var index = i;
+				var name = Player.ReadCachedName(ref caches[index], () => ResolveSeat(seats, index));
+				Assert.That(name, Is.EqualTo($"Hard AI {index + 1}"));
+				Assert.That(caches[index], Is.EqualTo($"Hard AI {index + 1}"));
+			}
+
+			// A settled name stays put when the seat list changes.
+			seats.Clear();
+			var kept = Player.ReadCachedName(ref caches[0], () => ResolveSeat(seats, 0));
+			Assert.That(kept, Is.EqualTo("Hard AI 1"));
 		}
 	}
 }

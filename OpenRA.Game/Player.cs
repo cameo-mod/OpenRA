@@ -108,17 +108,27 @@ namespace OpenRA
 		{
 			get
 			{
-				if (resolvedPlayerName != null)
-					return resolvedPlayerName;
-
 				// Cache only a settled name. Before World.Players holds this player the bot number is 0; caching that would
 				// show "Hard AI 0" for the whole match.
-				var name = ResolvePlayerName(out var settled);
-				if (settled)
-					resolvedPlayerName = name;
-
-				return name;
+				return ReadCachedName(ref resolvedPlayerName, () =>
+				{
+					var name = ResolvePlayerName(out var settled);
+					return (name, settled);
+				});
 			}
+		}
+
+		/// <summary>Returns the cached name, or resolves it and caches only when the resolver reports the name as settled.</summary>
+		internal static string ReadCachedName(ref string cache, Func<(string Name, bool Settled)> resolve)
+		{
+			if (cache != null)
+				return cache;
+
+			var (name, settled) = resolve();
+			if (settled)
+				cache = name;
+
+			return name;
 		}
 
 		public static FactionInfo ResolveFaction(
