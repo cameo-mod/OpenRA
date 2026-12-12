@@ -12,6 +12,7 @@
 using System;
 using System.Collections.Frozen;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 using OpenRA.Support;
 using OpenRA.Traits;
@@ -108,6 +109,10 @@ namespace OpenRA.Mods.Common.Traits
 		[Desc("Maximum distance (in cells) from center of the base expansion when checking for MCV deployment location.")]
 		public readonly int CBmodeMaxDeployRadius = 20;
 
+		[Desc("Perf/latency budget: after a site provider revokes an open MCV plan, the next idle-MCV scan runs within this many ticks",
+			"(never later than the regular scan). Lower reacts faster; each early scan costs one DeployMcvs pass.")]
+		public readonly int RevokeRescanTicks = 5;
+
 		public override object Create(ActorInitializer init) { return new McvExpansionManagerBotModule(init.Self, this); }
 
 		public override void RulesetLoaded(Ruleset rules, ActorInfo ai)
@@ -122,6 +127,9 @@ namespace OpenRA.Mods.Common.Traits
 
 			if (ConyardRelocationTimeout <= 0)
 				throw new YamlException("ConyardRelocationTimeout must be greater than zero.");
+
+			if (RevokeRescanTicks <= 0)
+				throw new YamlException("RevokeRescanTicks must be greater than zero.");
 		}
 	}
 
@@ -162,6 +170,9 @@ namespace OpenRA.Mods.Common.Traits
 		// Plans a provider gave for orders this module queued, until the MCV transforms, is lost or goes idle again.
 		readonly Dictionary<Actor, (int Provider, BotMcvPlan Plan)> issuedPlans = [];
 		readonly McvRejectionLogGate<Actor> rejectionLog = new();
+
+		// Reused snapshot of the issuedPlans keys for the per-tick revoke pass (no allocation per tick).
+		readonly List<Actor> revokeSnapshot = [];
 
 		PathFinder pathfinder;
 		ResourceMapBotModule resourceMapModule;
@@ -615,6 +626,7 @@ namespace OpenRA.Mods.Common.Traits
 		void IBotTick.BotTick(IBot bot)
 		{
 			TickConyardRelocationTimeouts();
+			RevokeOpenPlans(bot);
 
 			attackrespondcooldown--;
 
@@ -936,9 +948,30 @@ namespace OpenRA.Mods.Common.Traits
 
 				var plan = AskSiteProviders(mcv, out var provider);
 				var effects = McvPlanRouter.Route(plan.Kind, false);
+				if (effects.Action == McvPlanAction.RetreatMove)
+				{
+					QueueRetreat(bot, mcv, plan, provider);
+					return;
+				}
+
+				if (effects.Action == McvPlanAction.DeployAtCell)
+				{
+					if (QueueDeployAtCell(bot, mcv, plan, provider, effects, actorInfo, bi, transformsInfo.Offset))
+						QueueDeployTransform(bot, mcv, plan.Cell.Value);
+
+					return;
+				}
+
 				if (!effects.RunsLegacyPath)
 				{
 					RejectPlan(mcv, plan, provider, effects.Rejection);
+					return;
+				}
+
+				// A FieldSite waypoint off the map is refused before the search (never true for an empty Via).
+				if (!ViaOnMap(plan.Via))
+				{
+					RejectPlan(mcv, plan, provider, BotMcvPlanRejection.OffMap);
 					return;
 				}
 
@@ -955,6 +988,7 @@ namespace OpenRA.Mods.Common.Traits
 						srp.RequestLocation(resLoc.Value, desiredLocation.Value, mcv);
 				}
 
+				QueueViaOrders(bot, mcv, plan.Via);
 				bot.QueueOrder(new Order("Move", mcv, Target.FromCell(world, desiredLocation.Value), true));
 				if (effects.RecordsPlan)
 				{
@@ -969,6 +1003,12 @@ namespace OpenRA.Mods.Common.Traits
 				desiredLocation = mcv.Location;
 			}
 
+			QueueDeployTransform(bot, mcv, desiredLocation.Value);
+		}
+
+		// The deploy order and the base notice shared by every deploying path (search, DeployHere, in place).
+		void QueueDeployTransform(IBot bot, Actor mcv, CPos desiredLocation)
+		{
 			bot.QueueOrder(new Order("DeployTransform", mcv, true));
 
 			// When we don't have a construction yard, we notify the new location to other traits for defence,
@@ -978,10 +1018,74 @@ namespace OpenRA.Mods.Common.Traits
 			{
 				foreach (var n in notifyPositionsUpdated)
 				{
-					n.UpdatedBaseCenter(desiredLocation.Value);
-					n.UpdatedDefenseCenter(desiredLocation.Value);
+					n.UpdatedBaseCenter(desiredLocation);
+					n.UpdatedDefenseCenter(desiredLocation);
 				}
 			}
+		}
+
+		// The plan's waypoints as Move orders: the first replaces the current activity, the rest queue behind it. None for an empty Via.
+		void QueueViaOrders(IBot bot, Actor mcv, ImmutableArray<CPos> via)
+		{
+			foreach (var (cell, queued) in McvPlanRouter.ViaOrders(via))
+				bot.QueueOrder(new Order("Move", mcv, Target.FromCell(world, cell), queued));
+		}
+
+		bool ViaOnMap(ImmutableArray<CPos> via)
+		{
+			if (via.IsDefaultOrEmpty)
+				return true;
+
+			foreach (var cell in via)
+				if (!world.Map.Contains(cell))
+					return false;
+
+			return true;
+		}
+
+		// Retreat: one non-queued Move out of reach. No open plan, no receipt, no activeMCVs entry; an off-map cell is Rejected.
+		void QueueRetreat(IBot bot, Actor mcv, in BotMcvPlan plan, int provider)
+		{
+			if (!plan.Cell.HasValue || !world.Map.Contains(plan.Cell.Value))
+			{
+				RejectPlan(mcv, plan, provider, BotMcvPlanRejection.OffMap);
+				return;
+			}
+
+			bot.QueueOrder(new Order("Move", mcv, Target.FromCell(world, plan.Cell.Value), false));
+		}
+
+		// DeployHere: found the base on exactly the plan's cell. Refused (Rejected receipt, nothing ordered) when the cell or a waypoint
+		// is off the map, or the yard cannot be placed there. Otherwise the waypoints, the Move to the cell, the bookkeeping and the
+		// Ordered receipt of the search path; the caller then queues the deploy.
+		bool QueueDeployAtCell(IBot bot, Actor mcv, in BotMcvPlan plan, int provider, in McvPlanEffects effects, ActorInfo actorInfo, BuildingInfo bi, CVec offset)
+		{
+			if (!plan.Cell.HasValue || !world.Map.Contains(plan.Cell.Value) || !ViaOnMap(plan.Via))
+			{
+				RejectPlan(mcv, plan, provider, BotMcvPlanRejection.OffMap);
+				return false;
+			}
+
+			var cell = plan.Cell.Value;
+			if (!CanDeployAt(cell + offset, actorInfo, bi, mcv))
+			{
+				RejectPlan(mcv, plan, provider, BotMcvPlanRejection.IllegalCell);
+				return false;
+			}
+
+			// The final Move is skipped only when it would be a no-op: the MCV stands on the cell and has no waypoints to drive first.
+			QueueViaOrders(bot, mcv, plan.Via);
+			if (cell != mcv.Location || !plan.Via.IsDefaultOrEmpty)
+				bot.QueueOrder(new Order("Move", mcv, Target.FromCell(world, cell), true));
+
+			activeMCVs[mcv] = cell;
+			if (effects.RecordsPlan)
+			{
+				issuedPlans[mcv] = (provider, plan);
+				SendReceipt(provider, mcv, plan, BotMcvPlanOutcome.Ordered, BotMcvPlanRejection.None, null);
+			}
+
+			return true;
 		}
 
 		// First, find a suitable expansion location according to current mode,
@@ -1146,6 +1250,37 @@ namespace OpenRA.Mods.Common.Traits
 				rejectionLog.Forget(mcv);
 				SendReceipt(open.Provider, mcv, open.Plan, outcome, BotMcvPlanRejection.None, null);
 			}
+		}
+
+		// Every bot tick, nothing when no plan is open: a provider may take back a plan it gave. The MCV is stopped, the plan is
+		// closed with Revoked, its destination is dropped (a stale activeMCVs entry would block UnDeployConyard) and the next scan
+		// comes early. A dead, out-of-world or captured MCV is left to SettleIssuedPlans.
+		void RevokeOpenPlans(IBot bot)
+		{
+			if (issuedPlans.Count == 0)
+				return;
+
+			revokeSnapshot.Clear();
+			revokeSnapshot.AddRange(issuedPlans.Keys);
+			foreach (var mcv in revokeSnapshot)
+			{
+				if (mcv.IsDead || !mcv.IsInWorld || mcv.Owner != player)
+					continue;
+
+				var open = issuedPlans[mcv];
+				if (siteProviders == null || open.Provider < 0 || open.Provider >= siteProviders.Length)
+					continue;
+
+				if (!siteProviders[open.Provider].McvPlanRevoked(mcv))
+					continue;
+
+				bot.QueueOrder(new Order("Stop", mcv, false));
+				CloseOpenPlan(mcv, BotMcvPlanOutcome.Revoked);
+				activeMCVs.Remove(mcv);
+				scanInterval = Math.Min(scanInterval, Info.RevokeRescanTicks);
+			}
+
+			revokeSnapshot.Clear();
 		}
 
 		// Same cadence as CleanActiveMcvs: no clock of its own, nothing when no plan is open.

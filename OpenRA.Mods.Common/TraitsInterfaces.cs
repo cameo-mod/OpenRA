@@ -699,13 +699,19 @@ namespace OpenRA.Mods.Common.Traits
 		/// <summary>Not now, ask again at the next scan. The manager does nothing and records nothing.</summary>
 		Deferred,
 
-		/// <summary>Move this idle MCV out of reach to <see cref="BotMcvPlan.Cell"/> (not acted on by the manager yet).</summary>
+		/// <summary>
+		/// Move this idle MCV out of reach to <see cref="BotMcvPlan.Cell"/>. Acted on: one non-queued Move, with no open plan,
+		/// no receipt and no bookkeeping (an off-map cell is Rejected with OffMap).
+		/// </summary>
 		Retreat,
 
 		/// <summary>Go to this field: <see cref="BotMcvPlan.Cell"/> is the field centre the manager searches around.</summary>
 		FieldSite,
 
-		/// <summary>Found the base on exactly <see cref="BotMcvPlan.Cell"/> (not acted on by the manager yet).</summary>
+		/// <summary>
+		/// Found the base on exactly <see cref="BotMcvPlan.Cell"/>. Acted on: after the <see cref="BotMcvPlan.Via"/> waypoints the
+		/// manager moves there and deploys, recording an open plan (an off-map or illegal cell is Rejected, nothing is ordered).
+		/// </summary>
 		DeployHere,
 
 		/// <summary>There is no legal site within the provider's limits. Never "ask the native search": the manager does nothing.</summary>
@@ -729,6 +735,9 @@ namespace OpenRA.Mods.Common.Traits
 
 		/// <summary>The MCV is idle again while the plan was still open, so the manager closed the old plan before asking again.</summary>
 		Abandoned,
+
+		/// <summary>The provider revoked an open plan (<see cref="IBotMcvExpansionSiteProvider.McvPlanRevoked"/>); the manager stopped the MCV and closed the plan.</summary>
+		Revoked,
 	}
 
 	/// <summary>Why the manager refused a plan.</summary>
@@ -759,11 +768,33 @@ namespace OpenRA.Mods.Common.Traits
 		/// <summary>The provider's own id (a handout serial). The manager echoes it in receipts and never reads it.</summary>
 		public readonly int Token;
 
+		/// <summary>
+		/// Waypoints the MCV drives through, in order, before the plan's cell (FieldSite and DeployHere only). The first replaces the
+		/// current activity, the rest are queued. Empty for every other factory and for <c>default</c>: readers test
+		/// <see cref="ImmutableArray{T}.IsDefaultOrEmpty"/>, never <c>Length</c>.
+		/// </summary>
+		public readonly ImmutableArray<CPos> Via;
+
+		/// <summary>The most waypoints one plan may carry; a provider thins its path to this before building the plan.</summary>
+		public const int MaxPlanVia = 8;
+
 		BotMcvPlan(BotMcvPlanKind kind, CPos? cell, int token)
 		{
 			Kind = kind;
 			Cell = cell;
 			Token = token;
+			Via = default;
+		}
+
+		BotMcvPlan(BotMcvPlanKind kind, CPos cell, ImmutableArray<CPos> via, int token)
+		{
+			if (!via.IsDefaultOrEmpty && via.Length > MaxPlanVia)
+				throw new ArgumentException($"A plan carries at most {MaxPlanVia} waypoints, got {via.Length}.", nameof(via));
+
+			Kind = kind;
+			Cell = cell;
+			Token = token;
+			Via = via;
 		}
 
 		public static BotMcvPlan NoOpinion => default;
@@ -771,6 +802,12 @@ namespace OpenRA.Mods.Common.Traits
 		public static BotMcvPlan NoLegalSite(int token = 0) => new(BotMcvPlanKind.NoLegalSite, null, token);
 		public static BotMcvPlan FieldSite(CPos fieldCentre, int token = 0) => new(BotMcvPlanKind.FieldSite, fieldCentre, token);
 		public static BotMcvPlan DeployHere(CPos cell, int token = 0) => new(BotMcvPlanKind.DeployHere, cell, token);
+
+		/// <summary>FieldSite after the waypoints <paramref name="via"/>. Throws <see cref="ArgumentException"/> for more than <see cref="MaxPlanVia"/>.</summary>
+		public static BotMcvPlan FieldSite(CPos fieldCentre, ImmutableArray<CPos> via, int token = 0) => new(BotMcvPlanKind.FieldSite, fieldCentre, via, token);
+
+		/// <summary>DeployHere after the waypoints <paramref name="via"/>. Throws <see cref="ArgumentException"/> for more than <see cref="MaxPlanVia"/>.</summary>
+		public static BotMcvPlan DeployHere(CPos cell, ImmutableArray<CPos> via, int token = 0) => new(BotMcvPlanKind.DeployHere, cell, via, token);
 		public static BotMcvPlan Retreat(CPos destination, int token = 0) => new(BotMcvPlanKind.Retreat, destination, token);
 	}
 
@@ -794,6 +831,12 @@ namespace OpenRA.Mods.Common.Traits
 
 		/// <summary>What happened to a plan this provider gave. <paramref name="yard"/> is the new building for <see cref="BotMcvPlanOutcome.Deployed"/>, else null.</summary>
 		void McvPlanReceipt(Actor mcv, in BotMcvPlan plan, BotMcvPlanOutcome outcome, BotMcvPlanRejection rejection, Actor yard) { }
+
+		/// <summary>
+		/// Asked every bot tick for each MCV that has an open plan from this provider. True takes the plan back: the manager stops the
+		/// MCV, closes the plan with <see cref="BotMcvPlanOutcome.Revoked"/> and asks again soon. The default never revokes.
+		/// </summary>
+		bool McvPlanRevoked(Actor mcv) => false;
 	}
 
 	[RequireExplicitImplementation]

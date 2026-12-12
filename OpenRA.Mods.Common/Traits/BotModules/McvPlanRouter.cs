@@ -10,6 +10,8 @@
 #endregion
 
 using System;
+using System.Collections.Generic;
+using System.Collections.Immutable;
 
 namespace OpenRA.Mods.Common.Traits
 {
@@ -18,7 +20,22 @@ namespace OpenRA.Mods.Common.Traits
 	/// <param name="UsesPlanSite">The plan's cell replaces the manager's own expansion centre (FieldSite).</param>
 	/// <param name="RecordsPlan">The orders that follow are recorded as an open plan and answered with receipts (mobile MCVs only).</param>
 	/// <param name="Rejection">Not None: nothing happens and the provider gets a Rejected receipt with this reason.</param>
-	public readonly record struct McvPlanEffects(bool RunsLegacyPath, bool UsesPlanSite, bool RecordsPlan, BotMcvPlanRejection Rejection);
+	/// <param name="Action">Not None: the manager acts on the plan's own cell instead of its search (DeployHere, Retreat).</param>
+	public readonly record struct McvPlanEffects(bool RunsLegacyPath, bool UsesPlanSite, bool RecordsPlan, BotMcvPlanRejection Rejection,
+		McvPlanAction Action = McvPlanAction.None);
+
+	/// <summary>What the manager does with the plan's own cell when it does not run its search.</summary>
+	public enum McvPlanAction
+	{
+		/// <summary>Nothing of its own: the legacy path, a silent no-op or a rejection, as the other fields say.</summary>
+		None,
+
+		/// <summary>Checked (on the map, legal placement), then the waypoints, a Move to the cell and the deploy (DeployHere).</summary>
+		DeployAtCell,
+
+		/// <summary>One non-queued Move to the cell; no open plan, no receipt, no bookkeeping (Retreat).</summary>
+		RetreatMove,
+	}
 
 	/// <summary>How an open plan stands this scan.</summary>
 	public enum McvPlanSettlement
@@ -81,10 +98,35 @@ namespace OpenRA.Mods.Common.Traits
 				case BotMcvPlanKind.NoLegalSite:
 					return new McvPlanEffects(false, false, false, BotMcvPlanRejection.None);
 
-				// Declared by the contract and not acted on yet: refuse explicitly instead of guessing.
+				// Found the base on exactly the plan's cell: no search, an open plan with receipts (mobile MCVs only).
+				case BotMcvPlanKind.DeployHere:
+					return isYard
+						? new McvPlanEffects(false, false, false, BotMcvPlanRejection.WrongKindForActor)
+						: new McvPlanEffects(false, false, true, BotMcvPlanRejection.None, McvPlanAction.DeployAtCell);
+
+				// Out of reach: one Move, nothing recorded and no receipt (the provider owns the way back).
+				case BotMcvPlanKind.Retreat:
+					return isYard
+						? new McvPlanEffects(false, false, false, BotMcvPlanRejection.WrongKindForActor)
+						: new McvPlanEffects(false, false, false, BotMcvPlanRejection.None, McvPlanAction.RetreatMove);
+
+				// A kind added to the contract later and not acted on by this build: refuse explicitly instead of guessing.
 				default:
 					return new McvPlanEffects(false, false, false, isYard ? BotMcvPlanRejection.WrongKindForActor : BotMcvPlanRejection.Unsupported);
 			}
+		}
+
+		/// <summary>
+		/// The Move orders for a plan's waypoints, in order: the first replaces the current activity (not queued), the rest are
+		/// queued behind it. An empty or default array gives none.
+		/// </summary>
+		public static IEnumerable<(CPos Cell, bool Queued)> ViaOrders(ImmutableArray<CPos> via)
+		{
+			if (via.IsDefaultOrEmpty)
+				yield break;
+
+			for (var i = 0; i < via.Length; i++)
+				yield return (via[i], i > 0);
 		}
 
 		/// <summary>

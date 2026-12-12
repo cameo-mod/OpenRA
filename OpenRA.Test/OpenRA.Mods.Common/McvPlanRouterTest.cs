@@ -124,13 +124,11 @@ namespace OpenRA.Test
 		}
 
 		[Test]
-		public void KindsTheManagerDoesNotActOnYetAreRefusedExplicitly()
+		public void KindsTheManagerDoesNotActOnAreRefusedExplicitly()
 		{
+			// M2-d: DeployHere and Retreat are acted on for a mobile MCV now (McvPlanViaTest); a yard still refuses both.
 			foreach (var kind in new[] { BotMcvPlanKind.DeployHere, BotMcvPlanKind.Retreat })
-			{
-				Assert.That(McvPlanRouter.Route(kind, false), Is.EqualTo(Effects(false, false, false, BotMcvPlanRejection.Unsupported)), kind.ToString());
 				Assert.That(McvPlanRouter.Route(kind, true), Is.EqualTo(Effects(false, false, false, BotMcvPlanRejection.WrongKindForActor)), kind.ToString());
-			}
 
 			// An out-of-range value (a provider built against a newer contract) is refused, never routed to the legacy path.
 			Assert.That(McvPlanRouter.Route((BotMcvPlanKind)99, false).RunsLegacyPath, Is.False);
@@ -450,7 +448,12 @@ namespace OpenRA.Test
 			Assert.That(IndexIn(deploy, "bot.QueueOrder(new Order(\"Move\", mcv"), Is.LessThan(IndexIn(deploy, "if (effects.RecordsPlan)")));
 			Assert.That(recorded, Does.Contain("issuedPlans[mcv] = (provider, plan);"));
 			Assert.That(recorded, Does.Contain("BotMcvPlanOutcome.Ordered"));
-			Assert.That(Regex.Matches(Source(ManagerSource), @"issuedPlans\[mcv\] = ").Count, Is.EqualTo(1));
+
+			// M2-d: the only other record is DeployHere's, made the same way after its own Move (McvPlanViaTest pins its order).
+			var source = Source(ManagerSource);
+			Assert.That(Regex.Matches(source, @"issuedPlans\[mcv\] = ").Count, Is.EqualTo(2));
+			var deployAtCell = Block(source, "bool QueueDeployAtCell(");
+			Assert.That(Block(deployAtCell, "if (effects.RecordsPlan)"), Does.Contain("issuedPlans[mcv] = (provider, plan);"));
 		}
 
 		[Test]
