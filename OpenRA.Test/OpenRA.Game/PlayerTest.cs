@@ -9,6 +9,7 @@
  */
 #endregion
 
+using System.Linq;
 using NUnit.Framework;
 using OpenRA.Traits;
 
@@ -47,6 +48,33 @@ namespace OpenRA.Test
 		{
 			var name = Player.ResolveBotPlayerName(new IBotInfo[0], "hard_control", "Multi0", 1);
 			Assert.That(name, Is.EqualTo("Multi0"));
+		}
+
+		[TestCase(TestName = "Twelve bots of one type are numbered 1 to 12 in seat order")]
+		public void TwelveBotsOfOneTypeAreNumberedInSeatOrder()
+		{
+			var seats = Enumerable.Repeat("hard", 12).ToArray();
+			for (var i = 0; i < seats.Length; i++)
+				Assert.That(Player.BotNumberIn(seats, "hard", i), Is.EqualTo(i + 1));
+		}
+
+		[TestCase(TestName = "A bot seat not yet in World.Players has no number and must not be cached")]
+		public void SeatNotInWorldPlayersHasNoNumber()
+		{
+			var seats = Enumerable.Repeat("hard", 12).ToArray();
+			Assert.That(Player.BotNumberIn(seats, "hard", -1), Is.Zero);
+			Assert.That(Player.BotNumberIn(seats, "hard", seats.Length), Is.Zero);
+			Assert.That(Player.BotNumberIn(new string[0], "hard", 0), Is.Zero);
+		}
+
+		[TestCase(TestName = "Bot numbers count each bot type separately")]
+		public void BotNumbersCountEachTypeSeparately()
+		{
+			var seats = new string[] { "hard", null, "easy", "hard", "easy" };
+			Assert.That(Player.BotNumberIn(seats, "hard", 0), Is.EqualTo(1));
+			Assert.That(Player.BotNumberIn(seats, "hard", 3), Is.EqualTo(2));
+			Assert.That(Player.BotNumberIn(seats, "easy", 2), Is.EqualTo(1));
+			Assert.That(Player.BotNumberIn(seats, "easy", 4), Is.EqualTo(2));
 		}
 	}
 }

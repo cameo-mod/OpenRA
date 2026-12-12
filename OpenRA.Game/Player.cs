@@ -108,8 +108,16 @@ namespace OpenRA
 		{
 			get
 			{
-				resolvedPlayerName ??= ResolvePlayerName();
-				return resolvedPlayerName;
+				if (resolvedPlayerName != null)
+					return resolvedPlayerName;
+
+				// Cache only a settled name. Before World.Players holds this player the bot number is 0; caching that would
+				// show "Hard AI 0" for the whole match.
+				var name = ResolvePlayerName(out var settled);
+				if (settled)
+					resolvedPlayerName = name;
+
+				return name;
 			}
 		}
 
@@ -238,15 +246,31 @@ namespace OpenRA
 			return $"{ResolvedPlayerName} ({ClientIndex})";
 		}
 
-		string ResolvePlayerName()
+		string ResolvePlayerName(out bool settled)
 		{
-			if (IsBot)
-			{
-				var botsOfSameType = World.Players.Where(c => c.BotType == BotType).ToArray();
-				return ResolveBotPlayerName(botInfos, BotType, PlayerName, botsOfSameType.IndexOf(this) + 1);
-			}
+			settled = true;
+			if (!IsBot)
+				return PlayerName;
 
-			return PlayerName;
+			var number = BotNumberIn(World.Players.Select(p => p.BotType).ToArray(), BotType, Array.IndexOf(World.Players, this));
+			settled = number > 0;
+
+			// Not in World.Players yet: the raw name, and the caller must not cache it.
+			return settled ? ResolveBotPlayerName(botInfos, BotType, PlayerName, number) : PlayerName;
+		}
+
+		/// <summary>1-based number of the seat at seatIndex among the seats of the same bot type; 0 when the seat is not in the list yet.</summary>
+		internal static int BotNumberIn(IReadOnlyList<string> botTypesInSeatOrder, string botType, int seatIndex)
+		{
+			if (seatIndex < 0 || seatIndex >= botTypesInSeatOrder.Count)
+				return 0;
+
+			var number = 0;
+			for (var i = 0; i <= seatIndex; i++)
+				if (botTypesInSeatOrder[i] == botType)
+					number++;
+
+			return number;
 		}
 
 		internal static string ResolveBotPlayerName(IEnumerable<IBotInfo> botInfos, string botType, string playerName, int botNumber)
