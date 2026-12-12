@@ -83,7 +83,7 @@ namespace OpenRA.Test
 
 			Assert.That(body, Does.Contain("lobbyInfo.GlobalSettings.NewGameUid();"));
 			Assert.That(body.IndexOf("NewGameUid();", StringComparison.Ordinal),
-				Is.LessThan(body.IndexOf("sync_lobby", StringComparison.Ordinal)));
+				Is.LessThan(body.IndexOf("Command($\"sync_lobby", StringComparison.Ordinal)));
 		}
 
 		static string Source(string relativePath)

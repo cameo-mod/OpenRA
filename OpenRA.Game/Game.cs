@@ -294,7 +294,7 @@ namespace OpenRA
 				return;
 			}
 
-			// GAME-UID-FIX-01: a restart is a new game; the fresh uid travels in the sync_lobby payload below
+			// GAME-UID-FIX-01: a restart is a new game; the fresh uid is set before the lobby order is built below
 			lobbyInfo.GlobalSettings.NewGameUid();
 
 			var orders = new[]
