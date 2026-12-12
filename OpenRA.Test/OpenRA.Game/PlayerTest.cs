@@ -86,6 +86,11 @@ namespace OpenRA.Test
 			return number > 0 ? ($"Hard AI {number}", true) : ("Multi" + seatIndex, false);
 		}
 
+		static (string Name, bool Settled) ResolveSeatState((List<string> Seats, int Index) state)
+		{
+			return ResolveSeat(state.Seats, state.Index);
+		}
+
 		[TestCase(TestName = "A bot name read before World.Players is set is not cached, and later reads give 1 to N")]
 		public void BotNameReadEarlyIsNotCachedAndLaterReadsNumberFromOne()
 		{
@@ -93,7 +98,7 @@ namespace OpenRA.Test
 			string early = null;
 
 			// Read before World.Players holds the seat: raw name, nothing cached.
-			var earlyName = Player.ReadCachedName(ref early, () => ResolveSeat(seats, 0));
+			var earlyName = Player.ReadCachedName(ref early, (seats, 0), ResolveSeatState);
 			Assert.That(earlyName, Is.EqualTo("Multi0"));
 			Assert.That(early, Is.Null);
 
@@ -103,14 +108,14 @@ namespace OpenRA.Test
 			for (var i = 0; i < caches.Length; i++)
 			{
 				var index = i;
-				var name = Player.ReadCachedName(ref caches[index], () => ResolveSeat(seats, index));
+				var name = Player.ReadCachedName(ref caches[index], (seats, index), ResolveSeatState);
 				Assert.That(name, Is.EqualTo($"Hard AI {index + 1}"));
 				Assert.That(caches[index], Is.EqualTo($"Hard AI {index + 1}"));
 			}
 
 			// A settled name stays put when the seat list changes.
 			seats.Clear();
-			var kept = Player.ReadCachedName(ref caches[0], () => ResolveSeat(seats, 0));
+			var kept = Player.ReadCachedName(ref caches[0], (seats, 0), ResolveSeatState);
 			Assert.That(kept, Is.EqualTo("Hard AI 1"));
 		}
 	}
