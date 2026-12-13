@@ -71,6 +71,10 @@ namespace OpenRA.Mods.AS.Traits
 		[Desc("The category of deploy to use for exclusive deploys.")]
 		public readonly string DeployType = null;
 
+		[GrantedConditionReference]
+		[Desc("The condition granted while the actor is fully charged and can deploy: not deploying, deployed or cooling down, and not paused or disabled. Revoked otherwise.")]
+		public readonly string ReadyCondition = null;
+
 		[VoiceReference]
 		public readonly string Voice = "Action";
 
@@ -90,6 +94,7 @@ namespace OpenRA.Mods.AS.Traits
 		readonly bool canTurn;
 		int deployedToken = Actor.InvalidConditionToken;
 		int deployingToken = Actor.InvalidConditionToken;
+		int readyToken = Actor.InvalidConditionToken;
 
 		[VerifySync]
 		int ticks;
@@ -120,6 +125,7 @@ namespace OpenRA.Mods.AS.Traits
 			}
 
 			base.Created(self);
+			UpdateReadyCondition();
 		}
 
 		Order IIssueDeployOrder.IssueDeployOrder(Actor self, bool queued)
@@ -201,6 +207,7 @@ namespace OpenRA.Mods.AS.Traits
 				return;
 
 			deployState = TimedDeployState.Deploying;
+			UpdateReadyCondition();
 
 			if (!string.IsNullOrEmpty(Info.DeploySound))
 				Game.Sound.Play(SoundType.World, Info.DeploySound, self.CenterPosition);
@@ -228,6 +235,7 @@ namespace OpenRA.Mods.AS.Traits
 				deployingToken = self.RevokeCondition(deployingToken);
 
 			deployState = TimedDeployState.Active;
+			UpdateReadyCondition();
 		}
 
 		void RevokeDeploy()
@@ -263,6 +271,12 @@ namespace OpenRA.Mods.AS.Traits
 
 		void ITick.Tick(Actor self)
 		{
+			TickCharge();
+			UpdateReadyCondition();
+		}
+
+		void TickCharge()
+		{
 			if (IsTraitPaused || IsTraitDisabled)
 				return;
 
@@ -283,6 +297,18 @@ namespace OpenRA.Mods.AS.Traits
 
 		// Ready to take a deploy order now: charged, not paused and not disabled. DeployBotModule (TimedAbility) reads it.
 		public bool Ready => deployState == TimedDeployState.Ready && !IsTraitPaused && !IsTraitDisabled;
+
+		// Grants ReadyCondition exactly while Ready holds, so the condition marks a charged, deployable actor and nothing else.
+		void UpdateReadyCondition()
+		{
+			if (string.IsNullOrEmpty(Info.ReadyCondition))
+				return;
+
+			if (Ready && readyToken == Actor.InvalidConditionToken)
+				readyToken = self.GrantCondition(Info.ReadyCondition);
+			else if (!Ready && readyToken != Actor.InvalidConditionToken)
+				readyToken = self.RevokeCondition(readyToken);
+		}
 
 		float ISelectionBar.GetValue()
 		{
