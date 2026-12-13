@@ -90,14 +90,15 @@ namespace OpenRA.Support
 		public const int MapCapacity = 4096;
 		public const int StackCapacity = 16;
 
-		// Plan section 2: 15 exact names and 3 prefixes. Nothing else is sampled.
+		// Plan section 2: 15 exact names and 3 prefixes, plus "first_tick" (plan 3.3): the Dev trait emits it as a begin and end pair
+		// at its first tick, so the load-to-first-tick gap is a row pair with memory. Nothing else is sampled.
 		static readonly HashSet<string> ExactStages = new(StringComparer.Ordinal)
 		{
 			"NewWorld", "NewWorld.PrepareMap", "NewWorld.WorldCtor", "NewWorldRenderer",
 			"GC.Collect (pre-LoadComplete)", "LoadComplete", "GC.Collect (post-LoadComplete)",
 			"SpriteFonts", "LoadMaps", "StartGame",
 			"PrepareMap.InitializeLoaders", "PrepareMap.LoadSprites", "Map.Music",
-			"LoadSequences", "Map",
+			"LoadSequences", "Map", "first_tick",
 		};
 
 		static readonly string[] PrefixStages = { "LoadReservations.LoadFrames", "LoadReservations.BuildSheets", "Precache " };

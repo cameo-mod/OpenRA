@@ -118,14 +118,14 @@ namespace OpenRA.Test
 		}
 
 		[Test]
-		public void AllowListIsFifteenExactNamesAndThreePrefixes()
+		public void AllowListIsSixteenExactNamesAndThreePrefixes()
 		{
 			foreach (var name in new[]
 			{
 				"NewWorld", "NewWorld.PrepareMap", "NewWorld.WorldCtor", "NewWorldRenderer",
 				"GC.Collect (pre-LoadComplete)", "LoadComplete", "GC.Collect (post-LoadComplete)",
 				"SpriteFonts", "LoadMaps", "StartGame", "PrepareMap.InitializeLoaders", "PrepareMap.LoadSprites",
-				"Map.Music", "LoadSequences", "Map",
+				"Map.Music", "LoadSequences", "Map", "first_tick",
 				"LoadReservations.LoadFrames (wave files 3 of 5)", "LoadReservations.BuildSheets (x)", "Precache 32",
 			})
 				Assert.That(LoadStageSampler.IsAllowed(name), Is.True, name);
