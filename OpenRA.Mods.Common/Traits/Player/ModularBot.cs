@@ -97,9 +97,17 @@ namespace OpenRA.Mods.Common.Traits
 						{
 							// SIM-AGG-01: one BotModule span per module (a static bool read when aggregation is off).
 							// It runs inside this trait's own Tick row, which subtracts it from its exclusive time.
+#if CAMEO_DEV_LOGGING
+							// DEV (M5/M6): the same span also records the bytes this module allocated, into the world tick's sum.
+							var moduleBytes = SimAgg.BeginBotModuleBytes();
+							var moduleStart = SimAgg.Begin();
+							t.BotTick(this);
+							SimAgg.EndBotModule(moduleStart, moduleBytes, t);
+#else
 							var moduleStart = SimAgg.Begin();
 							t.BotTick(this);
 							SimAgg.End(moduleStart, SimPass.BotModule, t);
+#endif
 						}
 				});
 			}
