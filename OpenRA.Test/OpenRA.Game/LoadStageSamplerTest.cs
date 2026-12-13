@@ -14,6 +14,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using NUnit.Framework;
+#if CAMEO_DEV_LOGGING
+using OpenRA.Support;
+#endif
 
 namespace OpenRA.Test
 {
