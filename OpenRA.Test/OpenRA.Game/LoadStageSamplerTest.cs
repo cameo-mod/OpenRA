@@ -38,7 +38,7 @@ namespace OpenRA.Test
 		{
 			var lines = File.ReadAllLines(FindEngineSource(Path.Combine("OpenRA.Game", "Support", "LoadStageSampler.cs")));
 			var code = lines.Select(l => l.Trim()).Where(l => !l.StartsWith("//", StringComparison.Ordinal)).ToArray();
-			foreach (var forbidden in new[] { "GC.Collect", "GetTotalMemory(true)", "File.", "Directory.", "new PerfTimer", "System.IO" })
+			foreach (var forbidden in new[] { "GC.Collect(", "GetTotalMemory(true)", "File.", "Directory.", "new PerfTimer", "System.IO" })
 				Assert.That(code.Any(l => l.Contains(forbidden, StringComparison.Ordinal)), Is.False, forbidden);
 
 			var text = string.Join("\n", lines);

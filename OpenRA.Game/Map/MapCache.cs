@@ -193,10 +193,10 @@ namespace OpenRA
 			}
 			catch (Exception e)
 			{
-				mapPackage?.Dispose();
 #if CAMEO_DEV_LOGGING
 				LoadStageSampler.MapFailed();
 #endif
+				mapPackage?.Dispose();
 				Console.WriteLine($"Failed to load map: {map}");
 				Console.WriteLine("Details:");
 				Console.WriteLine(e);

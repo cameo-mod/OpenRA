@@ -191,6 +191,11 @@ namespace OpenRA.Support
 				else
 					probeStackOverflow = true;
 			}
+			else
+			{
+				// Unmatched end edge (no open begin on this thread): flag it, so a -1 is never read as a plain value.
+				probeStackOverflow = true;
+			}
 
 			// Steps 2 and 3: early returns, then sampling. Only sampling is skipped; step 4 still runs.
 			try
@@ -427,7 +432,13 @@ namespace OpenRA.Support
 				lock (Sync)
 				{
 					if (hasOpenMap)
+					{
 						OpenMapRef().PngDecoded = decoded;
+
+						// No decode ran: the cost of the condition is not a png term (plan 06 section 3.4).
+						if (!decoded)
+							OpenMapRef().PngTicks = 0;
+					}
 				}
 			}
 			catch (Exception)
