@@ -14,7 +14,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using NUnit.Framework;
-using OpenRA.Support;
 
 namespace OpenRA.Test
 {
@@ -23,7 +22,7 @@ namespace OpenRA.Test
 	sealed class LoadStageSamplerTest
 	{
 		// Identifiers that exist only for the DEV sampler. Each may appear only inside a CAMEO_DEV_LOGGING branch of the file that uses it.
-		static readonly string[] DevOnlyIdentifiers = { "LoadStageSampler", "StageHook", "LoadMapTerm" };
+		static readonly string[] DevOnlyIdentifiers = [ "LoadStageSampler", "StageHook", "LoadMapTerm" ];
 
 		[Test]
 		public void ReleaseSourcesKeepTheSamplerInsideDevBranches()

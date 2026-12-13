@@ -14,7 +14,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using NUnit.Framework;
-using OpenRA.Support;
 
 namespace OpenRA.Test
 {
@@ -26,11 +25,11 @@ namespace OpenRA.Test
 		// Identifiers that exist only for the DEV aggregate. Each one may appear only inside a
 		// CAMEO_DEV_LOGGING branch of the file that declares or uses it.
 		static readonly string[] DevOnlyIdentifiers =
-		{
+		[
 			"SimAggBuckets", "tickMicros", "tickBytes", "tickBotTicks", "tickBotBytes", "windowBotBytes",
 			"moduleBytes", "BeginBotModuleBytes", "EndBotModule", "AddBotTickAggregate", "GetAllocatedBytesForCurrentThread",
-				"GaugeWindow", "gaugeByName", "gaugeInOrder", "AddGauges", "OpenSpanDepth",
-		};
+			"GaugeWindow", "gaugeByName", "gaugeInOrder", "AddGauges", "OpenSpanDepth",
+		];
 
 		[Test]
 		public void ReleaseSourcesKeepBotTickIdentifiersInsideDevBranches()
