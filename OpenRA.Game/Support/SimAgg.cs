@@ -92,15 +92,12 @@ namespace OpenRA.Support
 		static int slotCount = 1; // slot 0: no owner, or the table is full
 		static long overflowCalls;
 #if CAMEO_DEV_LOGGING
-		// M5/M6 DEV: bot-module time and bytes summed over every bot and module of one world tick (one sample per tick).
-		const int TickSamples = 4096;
-		static readonly long[] botTickTicks = new long[TickSamples];
-		static readonly long[] botTickBytes = new long[TickSamples];
-		static readonly long[] botTickScratch = new long[TickSamples];
-		static int botTickCount;
-		static long botTickOverflow;
+		// M5/M6 DEV: per-world-tick bot-module time (microseconds) and bytes, summed over every bot and module of the tick.
+		static SimAggBuckets tickMicros;
+		static SimAggBuckets tickBytes;
 		static long tickBotTicks;
 		static long tickBotBytes;
+		static long windowBotBytes;
 		static long[] moduleBytes;
 #endif
 
@@ -148,6 +145,8 @@ namespace OpenRA.Support
 					maxTicks = new long[Capacity * PassCount];
 					calls = new int[Capacity * PassCount];
 #if CAMEO_DEV_LOGGING
+					tickMicros = new SimAggBuckets();
+					tickBytes = new SimAggBuckets();
 					moduleBytes = new long[Capacity];
 #endif
 				}
@@ -170,6 +169,8 @@ namespace OpenRA.Support
 				Array.Clear(maxTicks);
 				Array.Clear(calls);
 #if CAMEO_DEV_LOGGING
+				tickMicros?.Clear();
+				tickBytes?.Clear();
 				if (moduleBytes != null)
 					Array.Clear(moduleBytes);
 #endif
@@ -185,10 +186,9 @@ namespace OpenRA.Support
 			chainDepth = 0;
 			windowWorldTicks = 0;
 #if CAMEO_DEV_LOGGING
-			botTickCount = 0;
-			botTickOverflow = 0;
 			tickBotTicks = 0;
 			tickBotBytes = 0;
+			windowBotBytes = 0;
 #endif
 			windowStartTick = currentTick;
 			windowStartStamp = Stopwatch.GetTimestamp();
@@ -306,14 +306,9 @@ namespace OpenRA.Support
 			End(start, SimPass.WorldTick, typeof(World));
 			windowWorldTicks++;
 #if CAMEO_DEV_LOGGING
-			if (botTickCount < TickSamples)
-			{
-				botTickTicks[botTickCount] = tickBotTicks;
-				botTickBytes[botTickCount] = tickBotBytes;
-				botTickCount++;
-			}
-			else
-				botTickOverflow++;
+			tickMicros.Add(tickBotTicks * 1000000 / Stopwatch.Frequency);
+			tickBytes.Add(tickBotBytes);
+			windowBotBytes += tickBotBytes;
 			tickBotTicks = 0;
 			tickBotBytes = 0;
 #endif
@@ -340,51 +335,38 @@ namespace OpenRA.Support
 			moduleBytes[SlotFor(owner?.GetType())] += bytes;
 		}
 
-		static long NearestRank(long[] sorted, int n, int percent)
-		{
-			var rank = (int)Math.Ceiling(percent / 100.0 * n);
-			return sorted[Math.Clamp(rank, 1, n) - 1];
-		}
-
 		static void AddBotTickAggregate(List<string> lines)
 		{
-			var n = botTickCount;
-			lines.Add("bot_tick_agg ticks=" + n.ToString(CultureInfo.InvariantCulture)
-				+ " overflow_ticks=" + botTickOverflow.ToString(CultureInfo.InvariantCulture));
-			if (n == 0)
-				return;
+			lines.Add("bot_tick_agg ticks=" + tickMicros.Total.ToString(CultureInfo.InvariantCulture)
+				+ " overflow_ticks=" + tickMicros.Overflow.ToString(CultureInfo.InvariantCulture)
+				+ " max_us=" + tickMicros.Max.ToString(CultureInfo.InvariantCulture)
+				+ " p50_us_le=" + tickMicros.Percentile(50).ToString(CultureInfo.InvariantCulture)
+				+ " p95_us_le=" + tickMicros.Percentile(95).ToString(CultureInfo.InvariantCulture)
+				+ " p99_us_le=" + tickMicros.Percentile(99).ToString(CultureInfo.InvariantCulture));
 
-			long totalBytes = 0;
-			for (var i = 0; i < n; i++)
-				totalBytes += botTickBytes[i];
+			lines.Add("bot_tick_agg_alloc total_b=" + windowBotBytes.ToString(CultureInfo.InvariantCulture)
+				+ " overflow_ticks=" + tickBytes.Overflow.ToString(CultureInfo.InvariantCulture)
+				+ " max_b=" + tickBytes.Max.ToString(CultureInfo.InvariantCulture)
+				+ " p50_b_le=" + tickBytes.Percentile(50).ToString(CultureInfo.InvariantCulture)
+				+ " p95_b_le=" + tickBytes.Percentile(95).ToString(CultureInfo.InvariantCulture)
+				+ " p99_b_le=" + tickBytes.Percentile(99).ToString(CultureInfo.InvariantCulture));
 
-			Array.Copy(botTickTicks, botTickScratch, n);
-			Array.Sort(botTickScratch, 0, n);
-			lines.Add("bot_tick_agg_time p50_ms=" + F(Ms(NearestRank(botTickScratch, n, 50)))
-				+ " p95_ms=" + F(Ms(NearestRank(botTickScratch, n, 95)))
-				+ " p99_ms=" + F(Ms(NearestRank(botTickScratch, n, 99)))
-				+ " max_ms=" + F(Ms(botTickScratch[n - 1])));
-
-			Array.Copy(botTickBytes, botTickScratch, n);
-			Array.Sort(botTickScratch, 0, n);
-			lines.Add("bot_tick_agg_alloc p50_b=" + NearestRank(botTickScratch, n, 50).ToString(CultureInfo.InvariantCulture)
-				+ " p95_b=" + NearestRank(botTickScratch, n, 95).ToString(CultureInfo.InvariantCulture)
-				+ " p99_b=" + NearestRank(botTickScratch, n, 99).ToString(CultureInfo.InvariantCulture)
-				+ " max_b=" + botTickScratch[n - 1].ToString(CultureInfo.InvariantCulture)
-				+ " total_b=" + totalBytes.ToString(CultureInfo.InvariantCulture));
-
-			var modules = new List<(long Bytes, int Slot)>();
-			for (var slot = 0; slot < slotCount; slot++)
-				if (moduleBytes[slot] > 0)
-					modules.Add((moduleBytes[slot], slot));
-			modules.Sort((a, b) => b.Bytes.CompareTo(a.Bytes));
-			for (var k = 0; k < modules.Count && k < 16; k++)
+			// Top 16 module types by bytes: a selection pass, no sort.
+			var taken = new bool[slotCount];
+			for (var k = 0; k < 16; k++)
 			{
-				var slot = modules[k].Slot;
-				lines.Add("bot_module_alloc type=" + TypeName(slot)
-					+ " bytes=" + modules[k].Bytes.ToString(CultureInfo.InvariantCulture)
-					+ " calls=" + calls[slot * PassCount + (int)SimPass.BotModule].ToString(CultureInfo.InvariantCulture)
-					+ " total_ms=" + F(Ms(inclusive[slot * PassCount + (int)SimPass.BotModule])));
+				var best = -1;
+				for (var slot = 0; slot < slotCount; slot++)
+					if (!taken[slot] && moduleBytes[slot] > 0 && (best < 0 || moduleBytes[slot] > moduleBytes[best]))
+						best = slot;
+				if (best < 0)
+					break;
+
+				taken[best] = true;
+				lines.Add("bot_module_alloc type=" + TypeName(best)
+					+ " bytes=" + moduleBytes[best].ToString(CultureInfo.InvariantCulture)
+					+ " calls=" + calls[best * PassCount + (int)SimPass.BotModule].ToString(CultureInfo.InvariantCulture)
+					+ " total_ms=" + F(Ms(inclusive[best * PassCount + (int)SimPass.BotModule])));
 			}
 		}
 #endif
