@@ -4,7 +4,7 @@ using OpenRA.Mods.AS.Traits;
 namespace OpenRA.Test
 {
 	[TestFixture]
-	public class GrantTimedConditionOnDeployReadyTest
+	sealed class GrantTimedConditionOnDeployReadyTest
 	{
 		[Test]
 		public void ReadyConditionIsOffByDefault()

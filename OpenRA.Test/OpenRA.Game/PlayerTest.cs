@@ -9,7 +9,6 @@
  */
 #endregion
 
-using System;
 using System.Collections.Generic;
 using System.Linq;
 using NUnit.Framework;
@@ -66,7 +65,7 @@ namespace OpenRA.Test
 			var seats = Enumerable.Repeat("hard", 12).ToArray();
 			Assert.That(Player.BotNumberIn(seats, "hard", -1), Is.Zero);
 			Assert.That(Player.BotNumberIn(seats, "hard", seats.Length), Is.Zero);
-			Assert.That(Player.BotNumberIn(new string[0], "hard", 0), Is.Zero);
+			Assert.That(Player.BotNumberIn([], "hard", 0), Is.Zero);
 		}
 
 		[TestCase(TestName = "Bot numbers count each bot type separately")]

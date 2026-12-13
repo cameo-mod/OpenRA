@@ -106,6 +106,7 @@ namespace OpenRA.Mods.AS.Traits
 		int readyToken = Actor.InvalidConditionToken;
 
 		AmmoPool ammoPool;
+
 		// The Active window in ticks, fixed in Deploy. Read only by ISelectionBar.
 		int activeTicks;
 

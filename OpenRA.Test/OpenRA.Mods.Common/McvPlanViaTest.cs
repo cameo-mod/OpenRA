@@ -22,7 +22,7 @@ namespace OpenRA.Test
 	// E-MCV-B extended (M2-d commit 1): plan waypoints (Via), DeployHere and Retreat acted on for a mobile MCV, and the provider
 	// revoke. The router rows and the waypoint orders as pure functions, plus source pins on the manager. No World, no game.
 	[TestFixture]
-	public sealed class McvPlanViaTest
+	sealed class McvPlanViaTest
 	{
 		const string ManagerSource = "OpenRA.Mods.Common/Traits/BotModules/McvExpansionManagerBotModule.cs";
 
@@ -74,7 +74,6 @@ namespace OpenRA.Test
 		static ImmutableArray<CPos> Cells(int count) => Enumerable.Range(0, count).Select(i => new CPos(i, i + 1)).ToImmutableArray();
 
 		// ---- the router rows for the two kinds that are acted on now ------------------------------------------
-
 		[Test]
 		public void DeployHereRecordsAPlanAndDeploysAtTheCellForAMobileMcvAndAYardRefusesIt()
 		{
@@ -116,18 +115,17 @@ namespace OpenRA.Test
 		}
 
 		// ---- the waypoint orders ---------------------------------------------------------------------------
-
 		[Test]
 		public void NoWaypointsGiveNoOrders()
 		{
-			Assert.That(McvPlanRouter.ViaOrders(ImmutableArray<CPos>.Empty), Is.Empty);
+			Assert.That(McvPlanRouter.ViaOrders([]), Is.Empty);
 			Assert.That(McvPlanRouter.ViaOrders(default), Is.Empty);
 		}
 
 		[Test]
 		public void OneWaypointReplacesTheCurrentActivity()
 		{
-			var orders = McvPlanRouter.ViaOrders(ImmutableArray.Create(new CPos(4, 5))).ToArray();
+			var orders = McvPlanRouter.ViaOrders([new CPos(4, 5)]).ToArray();
 			Assert.That(orders, Is.EqualTo(new[] { (new CPos(4, 5), false) }));
 		}
 
@@ -141,7 +139,6 @@ namespace OpenRA.Test
 		}
 
 		// ---- the plan factories -----------------------------------------------------------------------------
-
 		[Test]
 		public void MoreThanMaxPlanViaWaypointsThrowAndMaxPlanViaIsAccepted()
 		{
@@ -196,27 +193,26 @@ namespace OpenRA.Test
 		}
 
 		// ---- source pins on the manager ----------------------------------------------------------------------
-
 		[Test]
 		public void TheRevokePassRunsEveryTickRightAfterTheRelocationTimeoutsAndOnlyOverASnapshotOfTheOpenPlans()
 		{
 			var source = Source(ManagerSource);
 			var tick = Block(source, "void IBotTick.BotTick(IBot bot)");
 			Assert.That(Regex.IsMatch(tick, @"^\{\s*TickConyardRelocationTimeouts\(\);\s*RevokeOpenPlans\(bot\);"), Is.True);
-			Assert.That(Regex.Matches(source, @"RevokeOpenPlans\(bot\);").Count, Is.EqualTo(1));
+			Assert.That(Regex.Count(source, @"RevokeOpenPlans\(bot\);"), Is.EqualTo(1));
 
 			var revoke = Block(source, "void RevokeOpenPlans(IBot bot)");
 			Assert.That(Regex.IsMatch(revoke, @"^\{\s*if \(issuedPlans\.Count == 0\)\s*return;"), Is.True);
 			Assert.That(IndexIn(revoke, "revokeSnapshot.AddRange(issuedPlans.Keys);"), Is.LessThan(IndexIn(revoke, "foreach (var mcv in revokeSnapshot)")));
 			Assert.That(revoke, Does.Not.Contain("foreach (var mcv in issuedPlans"));
-			Assert.That(revoke, Does.Contain("siteProviders[open.Provider].McvPlanRevoked(mcv)"));
+			Assert.That(revoke, Does.Contain("siteProviders[provider].McvPlanRevoked(mcv)"));
 		}
 
 		[Test]
 		public void ARevokeStopsTheMcvClosesThePlanOnceDropsTheDestinationAndRescansSoon()
 		{
 			var source = Source(ManagerSource);
-			Assert.That(Regex.Matches(source, @"CloseOpenPlan\(mcv, BotMcvPlanOutcome\.Revoked\);").Count, Is.EqualTo(1));
+			Assert.That(Regex.Count(source, @"CloseOpenPlan\(mcv, BotMcvPlanOutcome\.Revoked\);"), Is.EqualTo(1));
 
 			var revoke = Block(source, "void RevokeOpenPlans(IBot bot)");
 			var stop = IndexIn(revoke, "bot.QueueOrder(new Order(\"Stop\", mcv, false));");
@@ -262,7 +258,7 @@ namespace OpenRA.Test
 				Assert.That(retreat, Does.Not.Contain(forbidden), $"Retreat must not touch {forbidden}");
 
 			Assert.That(retreat, Does.Contain("RejectPlan(mcv, plan, provider, BotMcvPlanRejection.OffMap);"));
-			Assert.That(Regex.Matches(retreat, @"bot\.QueueOrder\(").Count, Is.EqualTo(1));
+			Assert.That(Regex.Count(retreat, @"bot\.QueueOrder\("), Is.EqualTo(1));
 			Assert.That(retreat, Does.Contain("bot.QueueOrder(new Order(\"Move\", mcv, Target.FromCell(world, plan.Cell.Value), false));"));
 		}
 
@@ -305,7 +301,7 @@ namespace OpenRA.Test
 			Assert.That(shared, Does.Contain("bot.QueueOrder(new Order(\"DeployTransform\", mcv, true));"));
 			Assert.That(shared, Does.Contain("n.UpdatedBaseCenter(desiredLocation);"));
 			Assert.That(shared, Does.Contain("n.UpdatedDefenseCenter(desiredLocation);"));
-			Assert.That(Regex.Matches(source, @"new Order\(""DeployTransform""").Count, Is.EqualTo(1));
+			Assert.That(Regex.Count(source, @"new Order\(""DeployTransform"""), Is.EqualTo(1));
 		}
 	}
 }

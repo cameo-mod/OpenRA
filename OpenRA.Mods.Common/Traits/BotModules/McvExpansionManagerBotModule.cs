@@ -931,7 +931,7 @@ namespace OpenRA.Mods.Common.Traits
 		// Find any MCV and deploy them at a sensible location.
 		void DeployMcv(IBot bot, Actor mcv, bool move)
 		{
-			CPos? desiredLocation = null;
+			CPos? desiredLocation;
 			var transformsInfo = mcv.Info.TraitInfo<TransformsInfo>();
 			var actorInfo = world.Map.Rules.Actors[transformsInfo.IntoActor];
 			var bi = actorInfo.TraitInfoOrDefault<BuildingInfo>();
@@ -1267,11 +1267,11 @@ namespace OpenRA.Mods.Common.Traits
 				if (mcv.IsDead || !mcv.IsInWorld || mcv.Owner != player)
 					continue;
 
-				var open = issuedPlans[mcv];
-				if (siteProviders == null || open.Provider < 0 || open.Provider >= siteProviders.Length)
+				var provider = issuedPlans[mcv].Provider;
+				if (siteProviders == null || provider < 0 || provider >= siteProviders.Length)
 					continue;
 
-				if (!siteProviders[open.Provider].McvPlanRevoked(mcv))
+				if (!siteProviders[provider].McvPlanRevoked(mcv))
 					continue;
 
 				bot.QueueOrder(new Order("Stop", mcv, false));

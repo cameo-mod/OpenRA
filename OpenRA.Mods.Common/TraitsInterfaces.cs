@@ -761,6 +761,9 @@ namespace OpenRA.Mods.Common.Traits
 	/// <summary>One provider answer for one MCV. <c>default</c> is <see cref="BotMcvPlanKind.NoOpinion"/>.</summary>
 	public readonly struct BotMcvPlan
 	{
+		/// <summary>The most waypoints one plan may carry; a provider thins its path to this before building the plan.</summary>
+		public const int MaxPlanVia = 8;
+
 		/// <summary>What the provider says.</summary>
 		public readonly BotMcvPlanKind Kind;
 
@@ -776,9 +779,6 @@ namespace OpenRA.Mods.Common.Traits
 		/// <see cref="ImmutableArray{T}.IsDefaultOrEmpty"/>, never <c>Length</c>.
 		/// </summary>
 		public readonly ImmutableArray<CPos> Via;
-
-		/// <summary>The most waypoints one plan may carry; a provider thins its path to this before building the plan.</summary>
-		public const int MaxPlanVia = 8;
 
 		BotMcvPlan(BotMcvPlanKind kind, CPos? cell, int token)
 		{

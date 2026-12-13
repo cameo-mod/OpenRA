@@ -121,7 +121,7 @@ namespace OpenRA.Graphics
 				source = (overlay, filename, id);
 			}
 			else if (fileSystem.TryGetPackageContaining(filename, out var package, out var resolvedName))
-				source = (package, resolvedName, pool != null ? new SpriteSourceId(package, resolvedName) : (SpriteSourceId?)null);
+				source = (package, resolvedName, pool != null ? new SpriteSourceId(package, resolvedName) : null);
 
 			sources[filename] = source;
 			return source;
@@ -139,7 +139,7 @@ namespace OpenRA.Graphics
 				return filename;
 
 			var id = Resolve(filename).Id;
-			return id.HasValue ? id.Value : new UnpooledSpriteKey(filename);
+			return id ?? (object)new UnpooledSpriteKey(filename);
 		}
 
 		static ISpriteFrame[] GetFrames(IReadOnlyFileSystem fileSystem, string filename, ISpriteLoader[] loaders)
@@ -285,10 +285,10 @@ namespace OpenRA.Graphics
 			var filesWithoutIdentity = 0;
 			foreach (var filename in orderedFilenames)
 			{
-				var source = sources[filename];
-				if (source.Package == null)
+				var package = sources[filename].Package;
+				if (package == null)
 					filesWithoutIdentity++;
-				else if (ReferenceEquals(source.Package, overlay))
+				else if (ReferenceEquals(package, overlay))
 					overlayFiles++;
 			}
 
@@ -357,13 +357,12 @@ namespace OpenRA.Graphics
 				{
 					var filename = orderedFilenames[i];
 					var tokens = reservationsByFilename[filename];
-					var source = sources[filename];
 
 					// Fall back to the full TryOpen search for any file the parallel pass didn't decode.
 					// TryGetPackageContaining only searches the fileIndex; TryOpen has an additional
 					// fallback that scans all mounted packages, which can find files that weren't indexed.
 					// Frames read this way did not come from the resolved source, so they never enter the pool.
-					var sourceId = source.Id;
+					var sourceId = sources[filename].Id;
 					if (!fileFrames.TryGetValue(filename, out var loadedFrames))
 					{
 						loadedFrames = GetFrames(fileSystem, filename, loaders);

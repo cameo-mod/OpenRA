@@ -28,6 +28,9 @@ namespace OpenRA.Test
 	[TestFixture]
 	sealed class SpriteCachePoolTest
 	{
+		// Every load that packs something opens one new 64x64 indexed sheet.
+		const long SheetBytes = 64 * 64;
+
 		static readonly MiniYamlNode.SourceLocation Location = new("test", 1);
 
 		[OneTimeSetUp]
@@ -156,9 +159,6 @@ namespace OpenRA.Test
 			}
 		}
 
-		// Every load that packs something opens one new 64x64 indexed sheet.
-		const long SheetBytes = 64 * 64;
-
 		static HashSet<Sheet> LiveSheets(SpriteCachePool pool)
 		{
 			return pool.SheetBuilders.Values.SelectMany(sb => sb.AllSheets).ToHashSet();
@@ -246,7 +246,7 @@ namespace OpenRA.Test
 				Assert.That(LoadFiles(pool, fs, true, "c.shp")[0][0], Is.SameAs(c));
 				Assert.That(pool.SessionCount, Is.EqualTo(1));
 				Assert.That(pool.ResidentBytes, Is.EqualTo(SheetBytes));
-				Assert.That(LiveSheets(pool), Is.EquivalentTo(new[] { c.Sheet }));
+				Assert.That(LiveSheets(pool), Is.EquivalentTo([c.Sheet]));
 			}
 		}
 
@@ -273,7 +273,7 @@ namespace OpenRA.Test
 			using (var pool = new SpriteCachePool(64, 64) { BudgetBytes = 2 * SheetBytes })
 			{
 				var fs = new FakeFileSystem();
-				fs.Indexed.With("f.shp", 1, 2).With("y.shp", 9);
+				fs.Indexed.With("f.shp", 1, 2).With("y.shp", "\t"u8.ToArray());
 
 				var frame0 = LoadFrames(pool, fs, true, "f.shp", 0)[0];
 				var frame1 = LoadFrames(pool, fs, true, "f.shp", 1)[1];
@@ -282,14 +282,14 @@ namespace OpenRA.Test
 				// Loads 3 and 4 use frame 1 and y, never frame 0. Load 4 is one session above the budget: frame 0's goes.
 				using (var cache = Cache(pool, fs, null))
 				{
-					cache.ReserveSprites("f.shp", ImmutableArray.Create(1), Location);
+					cache.ReserveSprites("f.shp", [1], Location);
 					cache.ReserveSprites("y.shp", default, Location);
 					cache.LoadReservations(null, true);
 				}
 
 				using (var cache = Cache(pool, fs, null))
 				{
-					cache.ReserveSprites("f.shp", ImmutableArray.Create(1), Location);
+					cache.ReserveSprites("f.shp", [1], Location);
 					cache.ReserveSprites("y.shp", default, Location);
 					cache.LoadReservations(null, true);
 				}
@@ -327,14 +327,14 @@ namespace OpenRA.Test
 				var foreign = new Sheet(SheetType.Indexed, new Size(64, 64));
 
 				Assert.That(builder.ReleaseSheets([first, foreign]), Is.EqualTo(1), "only sheets this builder owns are released");
-				Assert.That(builder.AllSheets, Is.EquivalentTo(new[] { second, third }));
+				Assert.That(builder.AllSheets, Is.EquivalentTo([second, third]));
 				Assert.That(builder.Current, Is.SameAs(third));
 
 				Assert.That(builder.ReleaseSheets([third]), Is.EqualTo(1));
 				Assert.That(builder.Current, Is.Null, "the current sheet was released");
 				var fourth = builder.Add([4], SpriteFrameType.Indexed8, new Size(1, 1)).Sheet;
 				Assert.That(fourth, Is.Not.SameAs(third));
-				Assert.That(builder.AllSheets, Is.EquivalentTo(new[] { second, fourth }));
+				Assert.That(builder.AllSheets, Is.EquivalentTo([second, fourth]));
 			}
 		}
 

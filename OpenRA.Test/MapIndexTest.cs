@@ -19,7 +19,7 @@ using OpenRA.FileSystem;
 namespace OpenRA.Test
 {
 	[TestFixture]
-	public sealed class MapIndexTest
+	sealed class MapIndexTest
 	{
 		// The UID of the fixture below: SHA-1 of map.bin's bytes followed by map.yaml's bytes (Map.ComputeUID, format 11, no map.png).
 		// Changing the UID rule must change this value together with MapIndex.SchemaVersion (plan section 4.2).
@@ -29,8 +29,8 @@ namespace OpenRA.Test
 		// order the OS returns. This package fixes the order (map.bin, then map.yaml: the order the golden value was computed in).
 		sealed class FixedOrderPackage : IReadOnlyPackage
 		{
-			readonly List<string> order = new();
-			readonly Dictionary<string, byte[]> files = new();
+			readonly List<string> order = [];
+			readonly Dictionary<string, byte[]> files = [];
 
 			public FixedOrderPackage(params (string Name, byte[] Bytes)[] items)
 			{
@@ -129,6 +129,7 @@ namespace OpenRA.Test
 		{
 			var path = Path.Combine(dir, "maps.index");
 			var first = MapIndex.Load(path);
+
 			// Modified "now": within the racy window of the moment it is hashed.
 			first.ResolveUid("mapA", "sig-1", DateTime.UtcNow.Ticks, () => "uid-1");
 			first.Save(path);
@@ -279,6 +280,7 @@ namespace OpenRA.Test
 		public void K_AnUnwritableIndexIsReportedAndNothingThrows()
 		{
 			var path = Path.Combine(dir, "maps.index");
+
 			// A directory where the tmp file must go makes the write fail (the same failure as a read-only support directory).
 			Directory.CreateDirectory(path + ".tmp");
 

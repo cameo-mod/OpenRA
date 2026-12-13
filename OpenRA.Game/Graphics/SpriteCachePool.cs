@@ -99,6 +99,12 @@ namespace OpenRA.Graphics
 	// skip file I/O and atlas packing for sprites already cached.
 	public sealed class SpriteCachePool : IDisposable
 	{
+		/// <summary>
+		/// A session is never dropped while one of the last ProtectedLoads loads used it: the load that is running, and
+		/// the one before it (whose world may still hold its sprites while the next map is prepared).
+		/// </summary>
+		public const int ProtectedLoads = 2;
+
 		readonly int bgraSheetSize;
 		readonly int indexedSheetSize;
 		readonly int bgraSheetMargin;
@@ -129,12 +135,6 @@ namespace OpenRA.Graphics
 
 			public Session(int id) { Id = id; }
 		}
-
-		/// <summary>
-		/// A session is never dropped while one of the last ProtectedLoads loads used it: the load that is running, and
-		/// the one before it (whose world may still hold its sprites while the next map is prepared).
-		/// </summary>
-		public const int ProtectedLoads = 2;
 
 		readonly List<Session> sessions = [];
 		readonly Dictionary<Sheet, Session> sessionsBySheet = new(ReferenceEqualityComparer.Instance);
@@ -283,8 +283,8 @@ namespace OpenRA.Graphics
 				ResolvedSprites.Remove(key);
 
 			var liveSources = new HashSet<SpriteSourceId>();
-			foreach (var key in ResolvedSprites.Keys)
-				liveSources.Add(key.Source);
+			foreach (var (keySource, _, _, _) in ResolvedSprites.Keys)
+				liveSources.Add(keySource);
 
 			var deadSources = new List<SpriteSourceId>();
 			foreach (var source in FrameCounts.Keys)
