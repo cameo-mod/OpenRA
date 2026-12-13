@@ -30,6 +30,13 @@ namespace OpenRA.Test
 	{
 		static readonly MiniYamlNode.SourceLocation Location = new("test", 1);
 
+		[OneTimeSetUp]
+		public static void AddPerfChannel()
+		{
+			// LoadReservations writes to the "perf" channel, which the test host never adds (the CheckYaml.cs:71 pattern).
+			Log.AddChannel("perf", null);
+		}
+
 		sealed class FakePackage : IReadOnlyPackage
 		{
 			readonly Dictionary<string, byte[]> files = new(StringComparer.Ordinal);
