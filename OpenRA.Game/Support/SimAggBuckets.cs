@@ -70,7 +70,10 @@ namespace OpenRA.Support
 			if (total == 0)
 				return 0;
 
-			var rank = (long)Math.Ceiling(percent / 100.0 * total);
+			// Nearest rank in integer arithmetic: ceil(p * total / 100), with p clamped to [0, 100]. Floating-point division can
+			// round the product just above a whole number and move the rank up by one.
+			var p = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+			var rank = (p * total + 99) / 100;
 			if (rank < 1)
 				rank = 1;
 

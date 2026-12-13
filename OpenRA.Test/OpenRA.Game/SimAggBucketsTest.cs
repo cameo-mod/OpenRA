@@ -29,6 +29,7 @@ namespace OpenRA.Test
 		{
 			"SimAggBuckets", "tickMicros", "tickBytes", "tickBotTicks", "tickBotBytes", "windowBotBytes",
 			"moduleBytes", "BeginBotModuleBytes", "EndBotModule", "AddBotTickAggregate", "GetAllocatedBytesForCurrentThread",
+				"GaugeWindow", "gaugeByName", "gaugeInOrder", "AddGauges", "OpenSpanDepth",
 		};
 
 		[Test]
@@ -187,6 +188,69 @@ namespace OpenRA.Test
 			var agg = lines.FirstOrDefault(l => l.StartsWith("bot_tick_agg ticks=", StringComparison.Ordinal));
 			Assert.That(agg, Is.Not.Null);
 			Assert.That(agg, Does.StartWith("bot_tick_agg ticks=1 overflow_ticks=0 "));
+		}
+
+		[Test]
+		public void PercentileRankIsExactIntegerArithmetic()
+		{
+			// 7 of 100 samples are 1 (bucket upper bound 1). The 7th rank is on them; the 8th rank is not.
+			var b = new SimAggBuckets();
+			for (var i = 0; i < 7; i++)
+				b.Add(1);
+			for (var i = 0; i < 93; i++)
+				b.Add(100);
+
+			Assert.That(b.Percentile(7), Is.EqualTo(1));
+			Assert.That(b.Percentile(8), Is.EqualTo(127));
+		}
+
+		[Test]
+		public void PercentileClampsThePercentToZeroAndHundred()
+		{
+			var b = new SimAggBuckets();
+			b.Add(1);
+			b.Add(100);
+
+			Assert.That(b.Percentile(101), Is.EqualTo(127));
+			Assert.That(b.Percentile(-5), Is.EqualTo(1));
+		}
+
+		[Test]
+		public void GaugeKeepsMaxAndLastPerWindowInFirstSeenOrder()
+		{
+			SimAgg.Gauge("pending_age_ticks", 5);
+			SimAgg.Gauge("deferred", 2);
+			SimAgg.Gauge("pending_age_ticks", 7);
+			SimAgg.Gauge("pending_age_ticks", 2);
+
+			var gauges = SimAgg.TakeWindow(0, null).Where(l => l.StartsWith("gauge ", StringComparison.Ordinal)).ToArray();
+			Assert.That(gauges, Is.EqualTo(new[]
+			{
+				"gauge pending_age_ticks samples=3 max=7 last=2",
+				"gauge deferred samples=1 max=2 last=2",
+			}));
+
+			Assert.That(SimAgg.TakeWindow(0, null).Any(l => l.StartsWith("gauge ", StringComparison.Ordinal)), Is.False,
+				"gauges start empty in the next window");
+		}
+
+		[Test]
+		public void FlushInsideAnOpenTickKeepsTheSpanStackAndCountsTheTickOnce()
+		{
+			var tick = SimAgg.BeginTick(1);
+			var trait = SimAgg.Begin(); // the trait span that calls the flush, as SimAggregator does
+			Assert.That(SimAgg.OpenSpanDepth, Is.EqualTo(2));
+
+			SimAgg.TakeWindow(0, null); // the flush runs with the WorldTick and trait spans open
+			Assert.That(SimAgg.OpenSpanDepth, Is.EqualTo(2), "a flush must not clear open spans");
+
+			SimAgg.End(trait, SimPass.BotModule, typeof(SimAggBucketsTest));
+			SimAgg.EndTick(tick);
+			Assert.That(SimAgg.OpenSpanDepth, Is.Zero);
+
+			var lines = SimAgg.TakeWindow(0, null);
+			Assert.That(lines.First(l => l.StartsWith("bot_tick_agg ticks=", StringComparison.Ordinal)), Does.StartWith("bot_tick_agg ticks=1 "));
+			Assert.That(lines.First(l => l.StartsWith("window ", StringComparison.Ordinal)), Does.Contains(" world_ticks=1 "));
 		}
 #endif
 	}

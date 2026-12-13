@@ -99,6 +99,19 @@ namespace OpenRA.Support
 		static long tickBotBytes;
 		static long windowBotBytes;
 		static long[] moduleBytes;
+
+		// M5 DEV: named gauges (pending-work age, deferred count, ...). Each window keeps the max and the last sample, and the
+		// names in first-seen order (no sort).
+		sealed class GaugeWindow
+		{
+			public string Name;
+			public long Max;
+			public long Last;
+			public int Samples;
+		}
+
+		static readonly Dictionary<string, GaugeWindow> gaugeByName = new();
+		static readonly List<GaugeWindow> gaugeInOrder = new();
 #endif
 
 		static readonly long[] ChildStack = new long[MaxDepth];
@@ -132,6 +145,10 @@ namespace OpenRA.Support
 		static int gcStartGen2;
 
 		public static bool Enabled => enabled;
+#if CAMEO_DEV_LOGGING
+		/// <summary>DEV only: how many spans are open on the span stack. Tests use it to check that a flush leaves open spans alone.</summary>
+		public static int OpenSpanDepth => depth;
+#endif
 
 		/// <summary>Switches aggregation on or off. The first Enable allocates the tables; Enable(true) starts a fresh window.</summary>
 		public static void Enable(bool on)
@@ -162,6 +179,20 @@ namespace OpenRA.Support
 		/// <summary>Clears every counter, the slow records and the open-span state, and starts a new window.</summary>
 		public static void Reset()
 		{
+			depth = 0;
+			chainChild = 0;
+			chainDepth = 0;
+			ClearWindow();
+		}
+
+		/// <summary>
+		/// Starts a new window and leaves the span stack alone. TakeWindow uses this. A flush runs inside the WorldTick span and the
+		/// trait span that calls it, and those spans keep their place, so their exclusive time stays right. Each span is recorded in
+		/// the window it closes in. The tick in progress keeps its bot accumulators (tickBotTicks, tickBotBytes), so a tick is
+		/// counted once, at EndTick, whichever actors ticked before the flush.
+		/// </summary>
+		static void ClearWindow()
+		{
 			if (inclusive != null)
 			{
 				Array.Clear(inclusive);
@@ -181,14 +212,12 @@ namespace OpenRA.Support
 			slowCount = 0;
 			slowMinTicks = 0;
 			overflowCalls = 0;
-			depth = 0;
-			chainChild = 0;
-			chainDepth = 0;
 			windowWorldTicks = 0;
 #if CAMEO_DEV_LOGGING
-			tickBotTicks = 0;
-			tickBotBytes = 0;
+			// tickBotTicks and tickBotBytes belong to the tick in progress (BeginTick and EndTick clear them), so they are kept here.
 			windowBotBytes = 0;
+			gaugeByName.Clear();
+			gaugeInOrder.Clear();
 #endif
 			windowStartTick = currentTick;
 			windowStartStamp = Stopwatch.GetTimestamp();
@@ -333,6 +362,34 @@ namespace OpenRA.Support
 			tickBotTicks += now - start;
 			tickBotBytes += bytes;
 			moduleBytes[SlotFor(owner?.GetType())] += bytes;
+		}
+
+		/// <summary>DEV only (M5): records one sample of a named gauge for the current window. Keeps the max and the last sample; no-op when off.</summary>
+		public static void Gauge(string name, long value)
+		{
+			if (!enabled)
+				return;
+
+			if (!gaugeByName.TryGetValue(name, out var g))
+			{
+				g = new GaugeWindow { Name = name };
+				gaugeByName.Add(name, g);
+				gaugeInOrder.Add(g);
+			}
+
+			if (g.Samples == 0 || value > g.Max)
+				g.Max = value;
+
+			g.Last = value;
+			g.Samples++;
+		}
+
+		static void AddGauges(List<string> lines)
+		{
+			foreach (var g in gaugeInOrder)
+				lines.Add("gauge " + g.Name + " samples=" + g.Samples.ToString(CultureInfo.InvariantCulture)
+					+ " max=" + g.Max.ToString(CultureInfo.InvariantCulture)
+					+ " last=" + g.Last.ToString(CultureInfo.InvariantCulture));
 		}
 
 		static void AddBotTickAggregate(List<string> lines)
@@ -615,8 +672,9 @@ namespace OpenRA.Support
 
 #if CAMEO_DEV_LOGGING
 			AddBotTickAggregate(lines);
+			AddGauges(lines);
 #endif
-			Reset();
+			ClearWindow();
 			return lines;
 		}
 	}
