@@ -156,13 +156,27 @@ namespace OpenRA
 			IReadOnlyPackage mapPackage = null;
 			try
 			{
+#if CAMEO_DEV_LOGGING
+				LoadStageSampler.MapBegin(map);
+#endif
 				using (new PerfTimer(map))
 				{
 					mapPackage = package.OpenPackage(map, modFiles);
 					if (mapPackage != null)
 					{
+#if CAMEO_DEV_LOGGING
+						var uidStamp = LoadStageSampler.Stamp();
+#endif
 						var uid = index == null ? Map.ComputeUID(mapPackage) : ResolveIndexedUid(index, package, map, mapPackage);
+#if CAMEO_DEV_LOGGING
+						LoadStageSampler.MapTerm(LoadMapTerm.Uid, uidStamp);
+						LoadStageSampler.MapUid(uid);
+						var updateStamp = LoadStageSampler.Stamp();
+#endif
 						previews[uid].UpdateFromMapWithoutOwningPackage(mapPackage, package, classification, gridType, modDataRules);
+#if CAMEO_DEV_LOGGING
+						LoadStageSampler.MapTerm(LoadMapTerm.Update, updateStamp);
+#endif
 						mapPackage.Dispose();
 
 						if (oldMap != uid)
@@ -173,10 +187,16 @@ namespace OpenRA
 						}
 					}
 				}
+#if CAMEO_DEV_LOGGING
+				LoadStageSampler.MapEnd();
+#endif
 			}
 			catch (Exception e)
 			{
 				mapPackage?.Dispose();
+#if CAMEO_DEV_LOGGING
+				LoadStageSampler.MapFailed();
+#endif
 				Console.WriteLine($"Failed to load map: {map}");
 				Console.WriteLine("Details:");
 				Console.WriteLine(e);

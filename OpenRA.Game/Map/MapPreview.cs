@@ -456,11 +456,25 @@ namespace OpenRA
 				newData.Status = MapStatus.Unavailable;
 			}
 
+#if CAMEO_DEV_LOGGING
+			var rulesStamp = LoadStageSampler.Stamp();
+#endif
 			newData.SetCustomRules(modData, this, yaml, modDataRules);
+#if CAMEO_DEV_LOGGING
+			LoadStageSampler.MapTerm(LoadMapTerm.Rules, rulesStamp);
+#endif
 
+#if CAMEO_DEV_LOGGING
+			var pngStamp = LoadStageSampler.Stamp();
+			var pngBefore = newData.Preview;
+#endif
 			if (cache.LoadPreviewImages && p.Contains("map.png"))
 				using (var dataStream = p.GetStream("map.png"))
 					newData.Preview = new Png(dataStream);
+#if CAMEO_DEV_LOGGING
+			LoadStageSampler.MapTerm(LoadMapTerm.Png, pngStamp);
+			LoadStageSampler.MapPngDecoded(!object.ReferenceEquals(pngBefore, newData.Preview));
+#endif
 
 			newData.ModifiedDate = p.Name != null ? File.GetLastWriteTime(p.Name) : DateTime.Now;
 

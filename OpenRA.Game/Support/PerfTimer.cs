@@ -33,6 +33,10 @@ namespace OpenRA.Support
 		long ticks;
 
 		static readonly ThreadLocal<PerfTimer> ParentThreadLocal = new();
+#if CAMEO_DEV_LOGGING
+		// LOAD-BASELINE-01 plan 06 (DEV only): the stage hook. Called before a timer's start stamp (begin) and after its end stamp (end).
+		public static Action<string, bool> StageHook = LoadStageSampler.OnStage;
+#endif
 
 		public PerfTimer(string name, float thresholdMs = 0)
 		{
@@ -42,6 +46,9 @@ namespace OpenRA.Support
 			parent = ParentThreadLocal.Value;
 			depth = parent == null ? (byte)0 : (byte)(parent.depth + 1);
 			ParentThreadLocal.Value = this;
+#if CAMEO_DEV_LOGGING
+			StageHook?.Invoke(name, true);
+#endif
 
 			ticks = Stopwatch.GetTimestamp();
 		}
@@ -49,6 +56,9 @@ namespace OpenRA.Support
 		public void Dispose()
 		{
 			ticks = Stopwatch.GetTimestamp() - ticks;
+#if CAMEO_DEV_LOGGING
+			StageHook?.Invoke(name, false);
+#endif
 
 			ParentThreadLocal.Value = parent;
 
