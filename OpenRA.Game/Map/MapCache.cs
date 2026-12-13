@@ -82,6 +82,9 @@ namespace OpenRA
 				tracker.UpdateMaps(this);
 		}
 
+		// MAPCACHE-INDEX-01: the index of this session. Set by LoadMaps; runtime LoadMap updates it in memory; written at Dispose (never during a game).
+		MapIndex runtimeIndex;
+
 		public void LoadMaps(ModData modData)
 		{
 			// Utility mod that does not support maps
@@ -125,11 +128,18 @@ namespace OpenRA
 				mapDirectoryTrackers.Add(new MapDirectoryTracker(package, classification));
 			}
 
+			// MAPCACHE-INDEX-01: startup only. The persistent UID index is read here and written once after the scan (never during a game).
+			var mapIndex = MapIndex.Load(MapIndex.PathFor(manifest.Id));
+
 			// PERF: Load the mod YAML once outside the loop, and reuse it when resolving each maps custom YAML.
 			var modDataRules = modData.GetRulesYaml();
 			foreach (var kv in MapLocations)
 				foreach (var map in kv.Key.Contents)
-					LoadMapInternal(map, kv.Key, kv.Value, null, gridType, modDataRules);
+					LoadMapInternal(map, kv.Key, kv.Value, null, gridType, modDataRules, mapIndex);
+
+			runtimeIndex = mapIndex;
+			mapIndex.Save(MapIndex.PathFor(manifest.Id), msg => Log.Write("debug", msg));
+			Log.Write("debug", $"Map index: {mapIndex.Hits} maps from the index, {mapIndex.Misses} hashed (discarded file: {mapIndex.Discarded})");
 
 			// We only want to track maps in runtime, not at loadtime
 			LastModifiedMap = null;
@@ -137,11 +147,11 @@ namespace OpenRA
 
 		public void LoadMap(string map, IReadOnlyPackage package, MapClassification classification, string oldMap)
 		{
-			LoadMapInternal(map, package, classification, oldMap);
+			LoadMapInternal(map, package, classification, oldMap, index: runtimeIndex);
 		}
 
 		void LoadMapInternal(string map, IReadOnlyPackage package, MapClassification classification, string oldMap,
-			MapGridType? gridType = null, MiniYamlNode[][] modDataRules = null)
+			MapGridType? gridType = null, MiniYamlNode[][] modDataRules = null, MapIndex index = null)
 		{
 			IReadOnlyPackage mapPackage = null;
 			try
@@ -151,7 +161,7 @@ namespace OpenRA
 					mapPackage = package.OpenPackage(map, modFiles);
 					if (mapPackage != null)
 					{
-						var uid = Map.ComputeUID(mapPackage);
+						var uid = index == null ? Map.ComputeUID(mapPackage) : ResolveIndexedUid(index, package, map, mapPackage);
 						previews[uid].UpdateFromMapWithoutOwningPackage(mapPackage, package, classification, gridType, modDataRules);
 						mapPackage.Dispose();
 
@@ -174,6 +184,14 @@ namespace OpenRA
 				Log.Write("debug", "Details:");
 				Log.Write("debug", e);
 			}
+		}
+
+		// MAPCACHE-INDEX-01: the UID from the index when the entry's stat signature is unchanged and not racy; otherwise the normal hash. Non-folder packages are never indexed.
+		static string ResolveIndexedUid(MapIndex index, IReadOnlyPackage package, string map, IReadOnlyPackage mapPackage)
+		{
+			var signature = MapIndex.SignatureOf(package, map, out var newestMtimeTicks);
+			var key = package is Folder folder ? Path.Combine(folder.Name, map) : map;
+			return index.ResolveUid(key, signature, newestMtimeTicks, () => Map.ComputeUID(mapPackage));
 		}
 
 		public IEnumerable<IReadWritePackage> EnumerateMapDirPackages(MapClassification classification = MapClassification.System)
@@ -484,6 +502,9 @@ namespace OpenRA
 
 		public void Dispose()
 		{
+			// MAPCACHE-INDEX-01: write the session's index (runtime map changes included). Never during a game; nothing here runs per tick.
+			runtimeIndex?.Save(MapIndex.PathFor(manifest.Id), msg => Log.Write("debug", msg));
+
 			if (previewLoaderThread == null)
 			{
 				sheetBuilder.Dispose();
