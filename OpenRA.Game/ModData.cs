@@ -110,7 +110,12 @@ namespace OpenRA
 			SpriteSequenceLoader = ObjectCreator.GetLoader<ISpriteSequenceLoader>(Manifest.SpriteSequenceFormat, "sequence");
 
 			if (Game.Settings.Graphics.CrossMapSpriteCache)
-				SpriteCachePool = new SpriteCachePool(Manifest.RendererConstants.SequenceBgraSheetSize, Manifest.RendererConstants.SequenceIndexedSheetSize);
+			{
+				SpriteCachePool = new SpriteCachePool(Manifest.RendererConstants.SequenceBgraSheetSize, Manifest.RendererConstants.SequenceIndexedSheetSize)
+				{
+					BudgetBytes = (long)Math.Max(0, Game.Settings.Graphics.SpritePoolBudgetMiB) * 1024 * 1024
+				};
+			}
 
 			Hotkeys = new HotkeyManager(ModFiles, ObjectCreator, Manifest);
 			Cursors = ParseCursors(Manifest, DefaultFileSystem);
@@ -187,7 +192,7 @@ namespace OpenRA
 				InitializeLoaders(map);
 
 			using (new Support.PerfTimer("PrepareMap.LoadSprites"))
-				map.Sequences.LoadSprites();
+				map.Sequences.LoadSprites(mapLoad: true);
 
 			// Load music with map assets mounted
 			using (new Support.PerfTimer("Map.Music"))

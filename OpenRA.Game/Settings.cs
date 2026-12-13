@@ -316,6 +316,10 @@ namespace OpenRA
 			"Disable on systems with very limited RAM. Takes effect on next mod load.")]
 		public bool CrossMapSpriteCache = true;
 
+		[Desc("Resident size in MiB above which a map load drops the sprite atlases that the last two loads did not use.",
+			"0 = no limit: atlases are kept until the mod is unloaded. Needs CrossMapSpriteCache. Takes effect on next mod load.")]
+		public int SpritePoolBudgetMiB = 0;
+
 		public GraphicSettings Clone()
 		{
 			return (GraphicSettings)MemberwiseClone();

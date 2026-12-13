@@ -55,7 +55,8 @@ namespace OpenRA.Graphics
 			SpriteCache = new SpriteCache(
 				fileSystem, modData.SpriteLoaders,
 				rc.SequenceBgraSheetSize, rc.SequenceIndexedSheetSize,
-				modData.SpriteCachePool);
+				modData.SpriteCachePool,
+				overlay: (fileSystem as Map)?.Package);
 			using (new Support.PerfTimer("LoadSequences"))
 				images = Load(fileSystem, additionalSequences);
 		}
@@ -105,9 +106,10 @@ namespace OpenRA.Graphics
 			return images;
 		}
 
-		public void LoadSprites()
+		/// <summary>mapLoad: see SpriteCache.LoadReservations. Only ModData.PrepareMap passes true.</summary>
+		public void LoadSprites(bool mapLoad = false)
 		{
-			SpriteCache.LoadReservations(modData);
+			SpriteCache.LoadReservations(modData, mapLoad);
 			foreach (var sequences in images.Values)
 				foreach (var sequence in sequences)
 					sequence.Value.ResolveSprites(SpriteCache);

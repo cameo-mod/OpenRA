@@ -1,0 +1,511 @@
+#region Copyright & License Information
+/*
+ * Copyright (c) The OpenRA Developers and Contributors
+ * This file is part of OpenRA, which is free software. It is made
+ * available to you under the terms of the GNU General Public License
+ * as published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version. For more
+ * information, see COPYING.
+ */
+#endregion
+
+using System;
+using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.IO;
+using System.Linq;
+using System.Numerics;
+using System.Threading;
+using NUnit.Framework;
+using OpenRA.FileSystem;
+using OpenRA.Graphics;
+using OpenRA.Primitives;
+
+namespace OpenRA.Test
+{
+	// SPRITE-POOL-KEY-01 part A: the cross-map pool is keyed on where a file really comes from, never on its bare name.
+	// Part B: a map load may drop the sessions (groups of sheets) that the last two loads did not use, to meet a byte budget.
+	[TestFixture]
+	sealed class SpriteCachePoolTest
+	{
+		static readonly MiniYamlNode.SourceLocation Location = new("test", 1);
+
+		sealed class FakePackage : IReadOnlyPackage
+		{
+			readonly Dictionary<string, byte[]> files = new(StringComparer.Ordinal);
+			int reads;
+
+			public FakePackage(string name) { Name = name; }
+
+			public string Name { get; }
+			public IEnumerable<string> Contents => files.Keys;
+			public int Reads => reads;
+
+			public FakePackage With(string filename, params byte[] bytes)
+			{
+				files[filename] = bytes;
+				return this;
+			}
+
+			public Stream GetStream(string filename)
+			{
+				if (!files.TryGetValue(filename, out var bytes))
+					return null;
+
+				Interlocked.Increment(ref reads);
+				return new MemoryStream(bytes);
+			}
+
+			public bool Contains(string filename) { return files.ContainsKey(filename); }
+			public IReadOnlyPackage OpenPackage(string filename, OpenRA.FileSystem.FileSystem context) { return null; }
+			public void Dispose() { }
+		}
+
+		// Indexed answers TryGetPackageContaining (the file index); Unindexed is reachable only through TryOpen.
+		sealed class FakeFileSystem : IReadOnlyFileSystem
+		{
+			public readonly FakePackage Indexed = new("mod");
+			public readonly FakePackage Unindexed = new("loose");
+
+			public Stream Open(string filename)
+			{
+				return TryOpen(filename, out var s) ? s : throw new FileNotFoundException(filename);
+			}
+
+			public bool TryGetPackageContaining(string path, out IReadOnlyPackage package, out string filename)
+			{
+				package = Indexed.Contains(path) ? Indexed : null;
+				filename = package != null ? path : null;
+				return package != null;
+			}
+
+			public bool TryOpen(string filename, out Stream s)
+			{
+				s = Indexed.GetStream(filename) ?? Unindexed.GetStream(filename);
+				return s != null;
+			}
+
+			public bool Exists(string filename) { return Indexed.Contains(filename) || Unindexed.Contains(filename); }
+			public bool IsExternalFile(string filename) { return false; }
+		}
+
+		sealed class FakeFrame : ISpriteFrame
+		{
+			public FakeFrame(byte value) { Data = [value]; }
+
+			public SpriteFrameType Type => SpriteFrameType.Indexed8;
+			public Size Size => new(1, 1);
+			public Size FrameSize => new(1, 1);
+			public Vector2 Offset => Vector2.Zero;
+			public byte[] Data { get; }
+			public bool DisableExportPadding => false;
+		}
+
+		// One 1x1 frame per byte of the file; the pixel is that byte.
+		sealed class FakeLoader : ISpriteLoader
+		{
+			public bool TryParseSprite(Stream s, string filename, out ISpriteFrame[] frames, out TypeDictionary metadata)
+			{
+				metadata = null;
+				frames = s.ReadAllBytes().Select(b => (ISpriteFrame)new FakeFrame(b)).ToArray();
+				return true;
+			}
+		}
+
+		static SpriteCache Cache(SpriteCachePool pool, FakeFileSystem fs, FakePackage overlay)
+		{
+			return new SpriteCache(fs, [new FakeLoader()], 64, 64, pool, overlay: overlay);
+		}
+
+		static Sprite Load(SpriteCachePool pool, FakeFileSystem fs, FakePackage overlay, string filename, object cacheKey = null)
+		{
+			using (var cache = Cache(pool, fs, overlay))
+			{
+				var token = cache.ReserveSprites(filename, default, Location, cacheKey: cacheKey);
+				cache.LoadReservations(null);
+				return cache.ResolveSprites(token)[0];
+			}
+		}
+
+		// One load of several files (all frames of each). Returns the sprites of each file, in the order given.
+		static Sprite[][] LoadFiles(SpriteCachePool pool, FakeFileSystem fs, bool mapLoad, params string[] filenames)
+		{
+			using (var cache = Cache(pool, fs, null))
+			{
+				var tokens = filenames.Select(f => cache.ReserveSprites(f, default, Location)).ToArray();
+				cache.LoadReservations(null, mapLoad);
+				return tokens.Select(cache.ResolveSprites).ToArray();
+			}
+		}
+
+		// One load of some frames of one file. Entries of frames that were not reserved are null.
+		static Sprite[] LoadFrames(SpriteCachePool pool, FakeFileSystem fs, bool mapLoad, string filename, params int[] frames)
+		{
+			using (var cache = Cache(pool, fs, null))
+			{
+				var token = cache.ReserveSprites(filename, ImmutableArray.Create(frames), Location);
+				cache.LoadReservations(null, mapLoad);
+				return cache.ResolveSprites(token);
+			}
+		}
+
+		// Every load that packs something opens one new 64x64 indexed sheet.
+		const long SheetBytes = 64 * 64;
+
+		static HashSet<Sheet> LiveSheets(SpriteCachePool pool)
+		{
+			return pool.SheetBuilders.Values.SelectMany(sb => sb.AllSheets).ToHashSet();
+		}
+
+		static FakeFileSystem FourFiles()
+		{
+			var fs = new FakeFileSystem();
+			fs.Indexed.With("a.shp", 1).With("b.shp", 2).With("c.shp", 3).With("d.shp", 4);
+			return fs;
+		}
+
+		[TestCase(TestName = "Budget 0 never drops a session")]
+		public void NoBudgetNeverDrops()
+		{
+			using (var pool = new SpriteCachePool(64, 64))
+			{
+				var fs = FourFiles();
+				var a = LoadFiles(pool, fs, true, "a.shp")[0][0];
+				LoadFiles(pool, fs, true, "b.shp");
+				LoadFiles(pool, fs, true, "c.shp");
+				LoadFiles(pool, fs, true, "d.shp");
+
+				Assert.That(pool.SessionCount, Is.EqualTo(4));
+				Assert.That(pool.ResidentBytes, Is.EqualTo(4 * SheetBytes));
+				Assert.That(LoadFiles(pool, fs, true, "a.shp")[0][0], Is.SameAs(a));
+				Assert.That(fs.Indexed.Reads, Is.EqualTo(4));
+			}
+		}
+
+		[TestCase(TestName = "Over budget, a map load drops the least recently used sessions first and no sprite stays on a dropped sheet")]
+		public void OverBudgetDropsOldestFirst()
+		{
+			using (var pool = new SpriteCachePool(64, 64) { BudgetBytes = 2 * SheetBytes })
+			{
+				var fs = FourFiles();
+				var a = LoadFiles(pool, fs, true, "a.shp")[0][0];
+				var b = LoadFiles(pool, fs, true, "b.shp")[0][0];
+				var c = LoadFiles(pool, fs, true, "c.shp")[0][0];
+				Assert.That(pool.SessionCount, Is.EqualTo(3), "two resident sessions fit the budget when load 3 starts");
+
+				// Load 4: three resident sessions, one too many. a (last used by load 1) goes; b and c stay.
+				LoadFiles(pool, fs, true, "d.shp");
+				Assert.That(pool.SessionCount, Is.EqualTo(3));
+				var live = LiveSheets(pool);
+				Assert.That(live, Has.No.Member(a.Sheet), "the dropped session's sheet left its builder");
+				Assert.That(live, Has.Member(b.Sheet).And.Member(c.Sheet));
+				Assert.That(pool.ResolvedSprites.Values.All(s => live.Contains(s.Sheet)), "no pooled sprite on a dropped sheet");
+				Assert.That(pool.ResolvedSprites, Has.Count.EqualTo(3));
+				Assert.That(pool.FrameCounts, Has.Count.EqualTo(3), "a source with no pooled sprite left is forgotten");
+
+				// Load 5: a is decoded and packed again; b (the oldest now) goes, c stays.
+				var a2 = LoadFiles(pool, fs, true, "a.shp")[0][0];
+				Assert.That(a2, Is.Not.SameAs(a));
+				Assert.That(fs.Indexed.Reads, Is.EqualTo(5));
+				live = LiveSheets(pool);
+				Assert.That(live, Has.No.Member(b.Sheet));
+				Assert.That(live, Has.Member(c.Sheet).And.Member(a2.Sheet));
+			}
+		}
+
+		[TestCase(TestName = "A session used by this load or the one before is never dropped, even above the budget")]
+		public void ProtectedSessionsAreKept()
+		{
+			using (var pool = new SpriteCachePool(64, 64) { BudgetBytes = SheetBytes })
+			{
+				var fs = FourFiles();
+				var a = LoadFiles(pool, fs, true, "a.shp")[0][0];
+				var ab = LoadFiles(pool, fs, true, "a.shp", "b.shp");
+				Assert.That(ab[0][0], Is.SameAs(a));
+				var b = ab[1][0];
+
+				// Load 3 uses both sessions: above the budget, but nothing may go.
+				ab = LoadFiles(pool, fs, true, "a.shp", "b.shp");
+				Assert.That(ab[0][0], Is.SameAs(a));
+				Assert.That(ab[1][0], Is.SameAs(b));
+				Assert.That(pool.SessionCount, Is.EqualTo(2));
+
+				// Load 4 uses neither, but load 3 (the previous load) did: both stay.
+				var c = LoadFiles(pool, fs, true, "c.shp")[0][0];
+				Assert.That(pool.SessionCount, Is.EqualTo(3));
+				Assert.That(LiveSheets(pool), Has.Member(a.Sheet).And.Member(b.Sheet));
+
+				// Load 5: a and b were last used two loads ago. Both go; c is in use and stays.
+				Assert.That(LoadFiles(pool, fs, true, "c.shp")[0][0], Is.SameAs(c));
+				Assert.That(pool.SessionCount, Is.EqualTo(1));
+				Assert.That(pool.ResidentBytes, Is.EqualTo(SheetBytes));
+				Assert.That(LiveSheets(pool), Is.EquivalentTo(new[] { c.Sheet }));
+			}
+		}
+
+		[TestCase(TestName = "A load that is not a map load never drops a session, even above the budget")]
+		public void OnlyAMapLoadDrops()
+		{
+			using (var pool = new SpriteCachePool(64, 64) { BudgetBytes = SheetBytes })
+			{
+				var fs = FourFiles();
+				var a = LoadFiles(pool, fs, false, "a.shp")[0][0];
+				LoadFiles(pool, fs, false, "b.shp");
+				LoadFiles(pool, fs, false, "c.shp");
+				LoadFiles(pool, fs, false, "d.shp");
+
+				Assert.That(pool.SessionCount, Is.EqualTo(4));
+				Assert.That(LiveSheets(pool), Has.Member(a.Sheet));
+				Assert.That(LoadFiles(pool, fs, false, "a.shp")[0][0], Is.SameAs(a));
+			}
+		}
+
+		[TestCase(TestName = "A file that lost some frames to a drop is decoded again and only the missing frames are packed")]
+		public void PartialDropRepacksOnlyTheMissingFrames()
+		{
+			using (var pool = new SpriteCachePool(64, 64) { BudgetBytes = 2 * SheetBytes })
+			{
+				var fs = new FakeFileSystem();
+				fs.Indexed.With("f.shp", 1, 2).With("y.shp", 9);
+
+				var frame0 = LoadFrames(pool, fs, true, "f.shp", 0)[0];
+				var frame1 = LoadFrames(pool, fs, true, "f.shp", 1)[1];
+				Assert.That(frame1.Sheet, Is.Not.SameAs(frame0.Sheet), "each load packs into its own session");
+
+				// Loads 3 and 4 use frame 1 and y, never frame 0. Load 4 is one session above the budget: frame 0's goes.
+				using (var cache = Cache(pool, fs, null))
+				{
+					cache.ReserveSprites("f.shp", ImmutableArray.Create(1), Location);
+					cache.ReserveSprites("y.shp", default, Location);
+					cache.LoadReservations(null, true);
+				}
+
+				using (var cache = Cache(pool, fs, null))
+				{
+					cache.ReserveSprites("f.shp", ImmutableArray.Create(1), Location);
+					cache.ReserveSprites("y.shp", default, Location);
+					cache.LoadReservations(null, true);
+				}
+
+				Assert.That(LiveSheets(pool), Has.No.Member(frame0.Sheet));
+				Assert.That(LiveSheets(pool), Has.Member(frame1.Sheet));
+
+				// Load 5 only reads y, so frame 1's session was last used by load 4.
+				LoadFiles(pool, fs, true, "y.shp");
+				Assert.That(pool.LastUsedLoadOf(frame1.Sheet), Is.EqualTo(4));
+
+				// Load 6 wants both frames: the file is decoded once more, frame 0 is packed again, frame 1 is the pooled sprite.
+				var reads = fs.Indexed.Reads;
+				var both = LoadFrames(pool, fs, true, "f.shp", 0, 1);
+				Assert.That(fs.Indexed.Reads, Is.EqualTo(reads + 1));
+				Assert.That(both[1], Is.SameAs(frame1), "the surviving frame is not packed twice");
+				Assert.That(both[0], Is.Not.SameAs(frame0));
+				Assert.That(LiveSheets(pool), Has.Member(both[0].Sheet));
+
+				// The pooled frame was found while packing (after the drop step): its session still counts as used by load 6.
+				Assert.That(pool.LastUsedLoadOf(frame1.Sheet), Is.EqualTo(6));
+			}
+		}
+
+		[TestCase(TestName = "ReleaseSheets removes exactly the given sheets, and a released current sheet is replaced")]
+		public void ReleaseSheetsByReference()
+		{
+			using (var builder = new SheetBuilder(SheetType.Indexed, 64))
+			{
+				var first = builder.Add([1], SpriteFrameType.Indexed8, new Size(1, 1)).Sheet;
+				builder.BeginNewSession();
+				var second = builder.Add([2], SpriteFrameType.Indexed8, new Size(1, 1)).Sheet;
+				builder.BeginNewSession();
+				var third = builder.Add([3], SpriteFrameType.Indexed8, new Size(1, 1)).Sheet;
+				var foreign = new Sheet(SheetType.Indexed, new Size(64, 64));
+
+				Assert.That(builder.ReleaseSheets([first, foreign]), Is.EqualTo(1), "only sheets this builder owns are released");
+				Assert.That(builder.AllSheets, Is.EquivalentTo(new[] { second, third }));
+				Assert.That(builder.Current, Is.SameAs(third));
+
+				Assert.That(builder.ReleaseSheets([third]), Is.EqualTo(1));
+				Assert.That(builder.Current, Is.Null, "the current sheet was released");
+				var fourth = builder.Add([4], SpriteFrameType.Indexed8, new Size(1, 1)).Sheet;
+				Assert.That(fourth, Is.Not.SameAs(third));
+				Assert.That(builder.AllSheets, Is.EquivalentTo(new[] { second, fourth }));
+			}
+		}
+
+		static string EngineRoot()
+		{
+			var dir = new DirectoryInfo(TestContext.CurrentContext.TestDirectory);
+			while (dir != null && !File.Exists(Path.Combine(dir.FullName, "OpenRA.Game", "Graphics", "SpriteCache.cs")))
+				dir = dir.Parent;
+
+			Assert.That(dir, Is.Not.Null, "the engine sources must be reachable from the test directory");
+			return dir.FullName;
+		}
+
+		[TestCase(TestName = "Source pin: sessions are dropped in one place, and only ModData.PrepareMap loads as a map load")]
+		public void EvictionHasOneCallSiteAndOneMapLoadCaller()
+		{
+			var root = EngineRoot();
+			var hits = new List<string>();
+			var mapLoads = new List<string>();
+			var loadCallers = new SortedSet<string>(StringComparer.Ordinal);
+			foreach (var project in Directory.GetDirectories(root, "OpenRA.*"))
+			{
+				if (Path.GetFileName(project) == "OpenRA.Test")
+					continue;
+
+				foreach (var file in Directory.GetFiles(project, "*.cs", SearchOption.AllDirectories))
+				{
+					var relative = Path.GetRelativePath(root, file).Replace('\\', '/');
+					if (relative.Contains("/obj/") || relative.Contains("/bin/"))
+						continue;
+
+					var text = File.ReadAllText(file);
+					if (text.Contains(".EvictToBudget("))
+						hits.Add(relative);
+					if (text.Contains("mapLoad: true") || text.Contains("LoadSprites(true") || text.Contains("LoadReservations(modData, true"))
+						mapLoads.Add(relative);
+					if (text.Contains(".LoadReservations(") || text.Contains(".LoadSprites("))
+						loadCallers.Add(relative);
+				}
+			}
+
+			Assert.That(hits, Is.EqualTo(new[] { "OpenRA.Game/Graphics/SpriteCache.cs" }));
+			Assert.That(mapLoads, Is.EqualTo(new[] { "OpenRA.Game/ModData.cs" }));
+
+			// Every caller of a sprite load. A new caller must be added here, after deciding that it is not a map load.
+			Assert.That(loadCallers, Is.EqualTo(new[]
+			{
+				"OpenRA.Game/Graphics/SequenceSet.cs",
+				"OpenRA.Game/ModData.cs",
+				"OpenRA.Mods.Common/UtilityCommands/BakeSequenceCommand.cs",
+				"OpenRA.Mods.Common/UtilityCommands/CheckMissingSprites.cs",
+				"OpenRA.Mods.Common/UtilityCommands/DumpSequenceSheetsCommand.cs",
+				"OpenRA.Mods.Common/UtilityCommands/RenderFootprintCommand.cs",
+			}));
+
+			// The drop step sits after the pool pre-pass and before the first wave.
+			var cache = File.ReadAllText(Path.Combine(root, "OpenRA.Game", "Graphics", "SpriteCache.cs"));
+			var evict = cache.IndexOf("pool.EvictToBudget()", StringComparison.Ordinal);
+			Assert.That(cache.IndexOf("reservationsByFilename.Remove(filename);", StringComparison.Ordinal), Is.LessThan(evict));
+			Assert.That(cache.IndexOf("for (var waveStart = 0;", StringComparison.Ordinal), Is.GreaterThan(evict));
+			Assert.That(cache.Split("pool.EvictToBudget()").Length, Is.EqualTo(2), "one call");
+		}
+
+		[TestCase(TestName = "A map file that shadows a mod file is decoded from the map and gets its own pool entry")]
+		public void OverlayShadowsModFile()
+		{
+			using (var pool = new SpriteCachePool(64, 64))
+			{
+				var fs = new FakeFileSystem();
+				fs.Indexed.With("a.shp", 1);
+				var map = new FakePackage("map").With("a.shp", 2);
+
+				var fromMap = Load(pool, fs, map, "a.shp");
+				Assert.That(map.Reads, Is.EqualTo(2), "one read for the content hash, one for the decode");
+				Assert.That(fs.Indexed.Reads, Is.Zero, "the mod file must not be read while the map shadows it");
+
+				var fromMod = Load(pool, fs, null, "a.shp");
+				Assert.That(fs.Indexed.Reads, Is.EqualTo(1));
+				Assert.That(fromMod, Is.Not.SameAs(fromMap), "a later load without the map must not get the map's sprite");
+
+				var fromModAgain = Load(pool, fs, null, "a.shp");
+				Assert.That(fromModAgain, Is.SameAs(fromMod), "pool hit");
+				Assert.That(fs.Indexed.Reads, Is.EqualTo(1), "a pool hit does not open the file");
+
+				// The same map loaded again is a new package instance with the same bytes.
+				var mapAgain = new FakePackage("map").With("a.shp", 2);
+				Assert.That(Load(pool, fs, mapAgain, "a.shp"), Is.SameAs(fromMap), "same content is a pool hit");
+				Assert.That(mapAgain.Reads, Is.EqualTo(1), "read once for the hash, not decoded again");
+			}
+		}
+
+		[TestCase(TestName = "Two maps with a map-only file of the same name and different bytes never share a sprite")]
+		public void MapOnlyFilesWithTheSameName()
+		{
+			using (var pool = new SpriteCachePool(64, 64))
+			{
+				var fs = new FakeFileSystem();
+				var first = Load(pool, fs, new FakePackage("map1").With("m.shp", 1), "m.shp");
+				var second = Load(pool, fs, new FakePackage("map2").With("m.shp", 2), "m.shp");
+
+				Assert.That(second, Is.Not.SameAs(first));
+				Assert.That(pool.FrameCounts, Has.Count.EqualTo(2));
+				Assert.That(pool.ResolvedSprites, Has.Count.EqualTo(2));
+			}
+		}
+
+		[TestCase(TestName = "A file with no source identity never enters the pool")]
+		public void FileWithoutIdentityBypassesThePool()
+		{
+			using (var pool = new SpriteCachePool(64, 64))
+			{
+				var fs = new FakeFileSystem();
+				fs.Unindexed.With("u.shp", 1);
+
+				Assert.That(Load(pool, fs, null, "u.shp"), Is.Not.Null, "the token is still resolved");
+				Assert.That(pool.ResolvedSprites, Is.Empty);
+				Assert.That(pool.FrameCounts, Is.Empty);
+
+				Load(pool, fs, null, "u.shp");
+				Assert.That(fs.Unindexed.Reads, Is.EqualTo(2), "read again on the next load: never a pool hit");
+			}
+		}
+
+		[TestCase(TestName = "A reservation with an UnpooledSpriteKey never reads or writes the pool")]
+		public void UnpooledKeyBypassesThePool()
+		{
+			using (var pool = new SpriteCachePool(64, 64))
+			{
+				var fs = new FakeFileSystem();
+				fs.Indexed.With("a.shp", 1);
+
+				var first = Load(pool, fs, null, "a.shp", new UnpooledSpriteKey("mask.shp"));
+				var second = Load(pool, fs, null, "a.shp", new UnpooledSpriteKey("mask.shp"));
+
+				Assert.That(pool.ResolvedSprites, Is.Empty);
+				Assert.That(second, Is.Not.SameAs(first));
+				Assert.That(fs.Indexed.Reads, Is.EqualTo(2));
+			}
+		}
+
+		[TestCase(TestName = "SourceIdOf gives a stable identity, or an unpooled key when there is none")]
+		public void SourceIdOfValues()
+		{
+			using (var pool = new SpriteCachePool(64, 64))
+			{
+				var fs = new FakeFileSystem();
+				fs.Indexed.With("a.shp", 1);
+				fs.Unindexed.With("u.shp", 1);
+
+				using (var one = Cache(pool, fs, null))
+				using (var two = Cache(pool, fs, null))
+				using (var mapA = Cache(pool, fs, new FakePackage("map").With("a.shp", 2)))
+				using (var mapB = Cache(pool, fs, new FakePackage("map").With("a.shp", 3)))
+				using (var mapA2 = Cache(pool, fs, new FakePackage("map").With("a.shp", 2)))
+				using (var noPool = Cache(null, fs, null))
+				{
+					Assert.That(one.SourceIdOf("a.shp"), Is.InstanceOf<SpriteSourceId>());
+					Assert.That(two.SourceIdOf("a.shp"), Is.EqualTo(one.SourceIdOf("a.shp")), "same mod package and name");
+					Assert.That(mapA.SourceIdOf("a.shp"), Is.Not.EqualTo(one.SourceIdOf("a.shp")), "the map's file is another source");
+					Assert.That(mapB.SourceIdOf("a.shp"), Is.Not.EqualTo(mapA.SourceIdOf("a.shp")), "different bytes");
+					Assert.That(mapA2.SourceIdOf("a.shp"), Is.EqualTo(mapA.SourceIdOf("a.shp")), "same bytes in a new package instance");
+					Assert.That(one.SourceIdOf("u.shp"), Is.InstanceOf<UnpooledSpriteKey>());
+					Assert.That(one.SourceIdOf("u.shp"), Is.EqualTo(two.SourceIdOf("u.shp")), "still deduplicates inside one load");
+					Assert.That(noPool.SourceIdOf("a.shp"), Is.EqualTo("a.shp"), "without a pool the name is enough");
+				}
+			}
+		}
+
+		[TestCase(TestName = "Without a pool the map file still wins over the mod file")]
+		public void OverlayWinsWithoutAPool()
+		{
+			var fs = new FakeFileSystem();
+			fs.Indexed.With("a.shp", 1);
+			var map = new FakePackage("map").With("a.shp", 2);
+
+			Assert.That(Load(null, fs, map, "a.shp"), Is.Not.Null);
+			Assert.That(map.Reads, Is.EqualTo(1), "decoded from the map, no hash without a pool");
+			Assert.That(fs.Indexed.Reads, Is.Zero);
+		}
+	}
+}
