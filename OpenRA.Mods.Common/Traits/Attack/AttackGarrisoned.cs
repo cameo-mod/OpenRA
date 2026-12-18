@@ -502,9 +502,21 @@ namespace OpenRA.Mods.Common.Traits
 				}
 		}
 
+		// M5-d (c) probe: marker types for SimAgg spans, so sim_agg.log names the phase of a slow AttackGarrisoned tick
+		// (PT1218 G2: 491 ms at 5,374 and 969 ms at 5,424). Off unless SimAggregator is enabled (DEV rules only): then each span is one static bool read.
+		sealed class ReconcileSpan { }
+		sealed class RefreshSpan { }
+		sealed class ScanSpan { }
+		sealed class FireSpan { }
+		sealed class CheckFireSpan { }
+		sealed class WeaponStationsSpan { }
+		sealed class BaseTickSpan { }
+
 		protected override void Tick(Actor self)
 		{
+			var span = OpenRA.Support.SimAgg.Begin();
 			Reconcile();
+			OpenRA.Support.SimAgg.End(span, OpenRA.Support.SimPass.Trait, typeof(ReconcileSpan));
 			IsAiming = false;
 			foreach (var station in stations)
 			{
@@ -517,6 +529,7 @@ namespace OpenRA.Mods.Common.Traits
 				}
 				if (station.Occupant == null)
 					continue;
+				span = OpenRA.Support.SimAgg.Begin();
 				var requested = RefreshTarget(station.RequestedTarget);
 				station.RequestedTarget = Valid(requested) ? requested : Target.Invalid;
 				var hasRequest = station.RequestedTarget.Type != TargetType.Invalid;
@@ -526,6 +539,8 @@ namespace OpenRA.Mods.Common.Traits
 				{
 					target = RefreshTarget(station.OpportunityTarget);
 					force = station.OpportunityForce;
+					OpenRA.Support.SimAgg.End(span, OpenRA.Support.SimPass.Trait, typeof(RefreshSpan));
+					span = OpenRA.Support.SimAgg.Begin();
 					var rescan = station.AutoTarget?.Info.DynamicWeaponPriority == true && !station.Persistent && !station.Retaliating
 						&& --station.ScanTicks <= 0;
 					if (rescan || !MayRetainOpportunity(station, target) || !Eligible(station, target, force, true).Any())
@@ -539,15 +554,24 @@ namespace OpenRA.Mods.Common.Traits
 						force = station.OpportunityForce = station.Persistent = station.Retaliating = false;
 					}
 					station.OpportunityTarget = target;
+					OpenRA.Support.SimAgg.End(span, OpenRA.Support.SimPass.Trait, typeof(ScanSpan));
 				}
+				else
+					OpenRA.Support.SimAgg.End(span, OpenRA.Support.SimPass.Trait, typeof(RefreshSpan));
 				if (station.WeaponStations.Any(g => g.Turret != null))
 				{
+					span = OpenRA.Support.SimAgg.Begin();
 					FireWeaponStations(station);
+					OpenRA.Support.SimAgg.End(span, OpenRA.Support.SimPass.Trait, typeof(WeaponStationsSpan));
 					continue;
 				}
+				span = OpenRA.Support.SimAgg.Begin();
 				var arms = Eligible(station, target, force, true).ToArray();
 				if (arms.Length == 0)
+				{
+					OpenRA.Support.SimAgg.End(span, OpenRA.Support.SimPass.Trait, typeof(FireSpan));
 					continue;
+				}
 				IsAiming = true;
 				var position = self.CenterPosition + Offset(station);
 				var yaw = (target.CenterPosition - position).Yaw;
@@ -556,12 +580,19 @@ namespace OpenRA.Mods.Common.Traits
 				station.Position?.SetCenterPosition(station.Occupant, position);
 				foreach (var arm in arms)
 					FireArm(station, arm, target, yaw);
+				OpenRA.Support.SimAgg.End(span, OpenRA.Support.SimPass.Trait, typeof(FireSpan));
 			}
+			span = OpenRA.Support.SimAgg.Begin();
 			base.Tick(self);
+			OpenRA.Support.SimAgg.End(span, OpenRA.Support.SimPass.Trait, typeof(BaseTickSpan));
 		}
 		void FireArm(FirePortStation station, Armament arm, Target target, WAngle yaw)
 		{
-			if (!arm.CheckFire(station.Occupant, station.Facing, target) || arm.Info.MuzzleSequence == null || station.Render == null)
+			// CheckFire runs the weapon and every INotifyAttack of the host and the occupant synchronously: its own span.
+			var span = OpenRA.Support.SimAgg.Begin();
+			var fired = arm.CheckFire(station.Occupant, station.Facing, target);
+			OpenRA.Support.SimAgg.End(span, OpenRA.Support.SimPass.Trait, typeof(CheckFireSpan));
+			if (!fired || arm.Info.MuzzleSequence == null || station.Render == null)
 				return;
 			var animation = new Animation(host.World, station.Render.GetImage(station.Occupant), () => yaw);
 			var muzzle = new AnimationWithOffset(animation, () => Offset(station), () => false,
