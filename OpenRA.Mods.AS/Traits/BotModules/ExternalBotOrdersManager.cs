@@ -23,6 +23,11 @@ namespace OpenRA.Mods.AS.Traits
 		bool ExactFor(Player player);
 	}
 
+	public interface IBotOrderFogReceipt
+	{
+		void DirectOrderRefused(string reason);
+	}
+
 	[Desc("Allows the player to issue the orders from actors with " + nameof(IssueOrderToBot) + ". etc")]
 	public class ExternalBotOrdersManagerInfo : ConditionalTraitInfo
 	{
@@ -112,9 +117,41 @@ namespace OpenRA.Mods.AS.Traits
 			return !hasModifier;
 		}
 
+		public static string DirectTargetRefusal(TargetType type, bool isSelf, bool actorVisible, bool cellVisible)
+		{
+			return type switch
+			{
+				TargetType.Actor when !isSelf && !actorVisible => "direct_actor_unverified",
+				TargetType.Terrain when !cellVisible => "direct_location_unverified",
+				TargetType.FrozenActor => "direct_frozen_unverified",
+				_ => null
+			};
+		}
+
 		public void AddEntry(Actor issuer, Order order, int chance)
 		{
-			ExactPolicy();
+			if (ExactPolicy())
+			{
+				var target = order.Target;
+				var type = target.Type;
+				var isSelf = type == TargetType.Actor && target.Actor == issuer;
+				var actorVisible = type == TargetType.Actor && !isSelf && target.Actor.CanBeViewedByPlayer(player);
+				var cellVisible = false;
+				if (type == TargetType.Terrain)
+				{
+					var cell = world.Map.CellContaining(target.CenterPosition);
+					cellVisible = world.Map.Contains(cell) && player.Shroud.IsVisible(cell);
+				}
+
+				var refusal = DirectTargetRefusal(type, isSelf, actorVisible, cellVisible);
+
+				if (refusal != null)
+				{
+					(fogPolicy as IBotOrderFogReceipt)?.DirectOrderRefused(refusal);
+					return;
+				}
+			}
+
 			directEntries[issuer] = (order, chance);
 		}
 
