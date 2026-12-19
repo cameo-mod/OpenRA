@@ -756,6 +756,9 @@ namespace OpenRA.Mods.Common.Traits
 
 		/// <summary>This engine build does not act on that kind.</summary>
 		Unsupported,
+
+		/// <summary>A marked field search did not find a deployable cell.</summary>
+		NoDeployCell,
 	}
 
 	/// <summary>One provider answer for one MCV. <c>default</c> is <see cref="BotMcvPlanKind.NoOpinion"/>.</summary>
@@ -780,15 +783,24 @@ namespace OpenRA.Mods.Common.Traits
 		/// </summary>
 		public readonly ImmutableArray<CPos> Via;
 
+		/// <summary>Report an unsuccessful ordinary field search to this provider.</summary>
+		public readonly bool ReportNoDeployCell;
+
+		/// <summary>The resource field associated with an exact recovery deployment, if any.</summary>
+		public readonly CPos? RecoveryFieldCentre;
+
 		BotMcvPlan(BotMcvPlanKind kind, CPos? cell, int token)
 		{
 			Kind = kind;
 			Cell = cell;
 			Token = token;
 			Via = default;
+			ReportNoDeployCell = false;
+			RecoveryFieldCentre = null;
 		}
 
-		BotMcvPlan(BotMcvPlanKind kind, CPos cell, ImmutableArray<CPos> via, int token)
+		BotMcvPlan(BotMcvPlanKind kind, CPos cell, ImmutableArray<CPos> via, int token,
+			bool reportNoDeployCell = false, CPos? recoveryFieldCentre = null)
 		{
 			if (!via.IsDefaultOrEmpty && via.Length > MaxPlanVia)
 				throw new ArgumentException($"A plan carries at most {MaxPlanVia} waypoints, got {via.Length}.", nameof(via));
@@ -797,6 +809,8 @@ namespace OpenRA.Mods.Common.Traits
 			Cell = cell;
 			Token = token;
 			Via = via;
+			ReportNoDeployCell = reportNoDeployCell;
+			RecoveryFieldCentre = recoveryFieldCentre;
 		}
 
 		public static BotMcvPlan NoOpinion => default;
@@ -811,6 +825,14 @@ namespace OpenRA.Mods.Common.Traits
 		/// <summary>DeployHere after the waypoints <paramref name="via"/>. Throws <see cref="ArgumentException"/> for more than <see cref="MaxPlanVia"/>.</summary>
 		public static BotMcvPlan DeployHere(CPos cell, ImmutableArray<CPos> via, int token = 0) => new(BotMcvPlanKind.DeployHere, cell, via, token);
 		public static BotMcvPlan Retreat(CPos destination, int token = 0) => new(BotMcvPlanKind.Retreat, destination, token);
+
+		/// <summary>Run the ordinary field search and report rejection when it finds no deployable cell.</summary>
+		public static BotMcvPlan FieldSiteWithRejection(CPos fieldCentre, ImmutableArray<CPos> via, int token) =>
+			new(BotMcvPlanKind.FieldSite, fieldCentre, via, token, reportNoDeployCell: true);
+
+		/// <summary>Deploy at the certified cell and retain the associated resource field for the manager notification.</summary>
+		public static BotMcvPlan RecoverAtField(CPos cell, CPos fieldCentre, ImmutableArray<CPos> via, int token) =>
+			new(BotMcvPlanKind.DeployHere, cell, via, token, recoveryFieldCentre: fieldCentre);
 	}
 
 	/// <summary>
