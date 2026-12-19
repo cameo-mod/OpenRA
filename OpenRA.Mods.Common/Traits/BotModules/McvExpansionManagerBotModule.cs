@@ -1,4 +1,4 @@
-﻿#region Copyright & License Information
+#region Copyright & License Information
 /*
  * Copyright (c) The OpenRA Developers and Contributors
  * This file is part of OpenRA, which is free software. It is made
@@ -979,7 +979,12 @@ namespace OpenRA.Mods.Common.Traits
 				allowfallback = true;
 				desiredLocation = deployLocation;
 				if (desiredLocation == null)
+				{
+					if (plan.ReportNoDeployCell)
+						RejectPlan(mcv, plan, provider, BotMcvPlanRejection.NoDeployCell);
+
 					return;
+				}
 
 				activeMCVs[mcv] = checkloc;
 				if (resLoc != null)
@@ -1071,6 +1076,34 @@ namespace OpenRA.Mods.Common.Traits
 			{
 				RejectPlan(mcv, plan, provider, BotMcvPlanRejection.IllegalCell);
 				return false;
+			}
+
+			if (plan.RecoveryFieldCentre is CPos fieldCentre)
+			{
+				if (!world.Map.Contains(fieldCentre))
+				{
+					RejectPlan(mcv, plan, provider, BotMcvPlanRejection.OffMap);
+					return false;
+				}
+
+				var mobile = mcv.TraitOrDefault<Mobile>();
+				if (mobile == null)
+				{
+					RejectPlan(mcv, plan, provider, BotMcvPlanRejection.NotMobile);
+					return false;
+				}
+
+				// The provider certified the earlier legs. Recheck the final leg from the last waypoint or the current cell.
+				var source = plan.Via.IsDefaultOrEmpty ? mcv.Location : plan.Via[^1];
+				if (source != cell && !pathfinder.PathMightExistForLocomotorBlockedByImmovable(mobile.Locomotor, source, cell))
+				{
+					RejectPlan(mcv, plan, provider, BotMcvPlanRejection.Unreachable);
+					return false;
+				}
+
+				if (mcvExpansionMode == BotMcvExpansionMode.CheckResource)
+					foreach (var srp in suggestRefineryProduction)
+						srp.RequestLocation(fieldCentre, cell, mcv);
 			}
 
 			// The final Move is skipped only when it would be a no-op: the MCV stands on the cell and has no waypoints to drive first.
