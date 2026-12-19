@@ -70,6 +70,14 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 			widget.Get<LabelWidget>("CONNECTING_DESC").GetText = () => connectingDesc;
 		}
 
+		protected override void Dispose(bool disposing)
+		{
+			if (disposing)
+				Game.ConnectionStateChanged -= ConnectionStateChanged;
+
+			base.Dispose(disposing);
+		}
+
 		public static void Connect(ConnectionTarget endpoint, string password, Action onConnect, Action onAbort)
 		{
 			Game.JoinServer(endpoint, password);
