@@ -13,6 +13,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using OpenRA.Graphics;
 using OpenRA.Mods.Common.Effects;
 using OpenRA.Primitives;
@@ -394,17 +395,21 @@ namespace OpenRA.Mods.Common.Traits
 			}
 		}
 
-		static World detectorCacheWorld;
-		static int detectorCacheTick = -1;
-		static CloakDetector[] detectorCache = [];
+		sealed class DetectorSnapshot
+		{
+			public int Tick = -1;
+			public CloakDetector[] Detectors;
+		}
+
+		// The detector owners reference their world. Hold their snapshot only while that world's key is alive.
+		static readonly ConditionalWeakTable<World, DetectorSnapshot> DetectorSnapshots = new();
 
 		static CloakDetector[] GetDetectors(World world)
 		{
-			if (detectorCacheWorld != world || detectorCacheTick != world.WorldTick)
+			var snapshot = DetectorSnapshots.GetValue(world, static _ => new DetectorSnapshot());
+			if (snapshot.Detectors == null || snapshot.Tick != world.WorldTick)
 			{
-				detectorCacheWorld = world;
-				detectorCacheTick = world.WorldTick;
-				detectorCache = world.ActorsWithTrait<DetectCloaked>()
+				snapshot.Detectors = world.ActorsWithTrait<DetectCloaked>()
 					.Where(a => a.Actor.IsInWorld && !a.Trait.IsTraitDisabled)
 					.Select(a =>
 					{
@@ -412,9 +417,10 @@ namespace OpenRA.Mods.Common.Traits
 						return new CloakDetector(a.Actor.Owner, a.Actor.CenterPosition, range * range, a.Trait.Info.DetectionTypes);
 					})
 					.ToArray();
+				snapshot.Tick = world.WorldTick;
 			}
 
-			return detectorCache;
+			return snapshot.Detectors;
 		}
 
 		public bool IsVisibleForRender(Actor self, OpenRA.Player viewer)
