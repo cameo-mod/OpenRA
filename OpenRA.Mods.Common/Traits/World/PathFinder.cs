@@ -32,6 +32,13 @@ namespace OpenRA.Mods.Common.Traits
 			"Defaults to 125%.")]
 		public int HeuristicWeightPercentage = 125;
 
+		[Desc("Reuse identical terrain-only paths within one world tick. Off pending parity and performance gates.")]
+		public readonly bool ReuseMovePaths = false;
+#if CAMEO_DEV_LOGGING
+		[Desc("Measure duplicate searches without skipping any search.")]
+		public readonly bool ShadowMovePaths = false;
+#endif
+
 		public override object Create(ActorInitializer init)
 		{
 			return new PathFinder(init.Self, this);
@@ -43,6 +50,8 @@ namespace OpenRA.Mods.Common.Traits
 		public static readonly List<CPos> NoPath = [];
 
 		readonly World world;
+		MovePathReuse movePaths;
+		bool skipDuplicate;
 		readonly PathFinderInfo info;
 		PathFinderOverlay pathFinderOverlay;
 		Dictionary<Locomotor, HierarchicalPathFinder> hierarchicalPathFindersBlockedByNoneByLocomotor;
@@ -68,6 +77,20 @@ namespace OpenRA.Mods.Common.Traits
 
 			// Requires<LocomotorInfo> ensures all Locomotors have been initialized.
 			var locomotors = w.WorldActor.TraitsImplementing<Locomotor>().ToList();
+			skipDuplicate = info.ReuseMovePaths;
+			var observe = false;
+#if CAMEO_DEV_LOGGING
+			observe = info.ShadowMovePaths;
+			skipDuplicate &= !observe;
+#endif
+			if (skipDuplicate || observe)
+			{
+				movePaths = new MovePathReuse();
+				w.ActorMap.CellUpdated += movePaths.Invalidate;
+				w.Map.CellProjectionChanged += movePaths.Invalidate;
+				foreach (var locomotor in locomotors)
+					locomotor.CellCostChanged += movePaths.CostChanged;
+			}
 			hierarchicalPathFindersBlockedByNoneByLocomotor = locomotors.ToDictionary(
 				locomotor => locomotor,
 				locomotor => new HierarchicalPathFinder(world, locomotor, w.ActorMap, BlockedByActor.None));
@@ -210,8 +233,31 @@ namespace OpenRA.Mods.Common.Traits
 				}
 
 				// Use a hierarchical path search, which performs a guided bidirectional search.
-				return GetHierarchicalPathFinder(locomotor, check, ignoreActor).FindPath(
-					self, source, target, check, HeuristicWeightPercentage, customCost, ignoreActor, inReverse, laneBias, pathFinderOverlay);
+				var finder = GetHierarchicalPathFinder(locomotor, check, ignoreActor);
+				if (movePaths == null || customCost != null || ignoreActor != null || inReverse || pathFinderOverlay?.Enabled == true ||
+					source.Layer != 0 || target.Layer != 0 || (skipDuplicate && check != BlockedByActor.None))
+					return finder.FindPath(self, source, target, check, HeuristicWeightPercentage, customCost, ignoreActor, inReverse, laneBias, pathFinderOverlay);
+
+				// Layer entry/exit and dynamic blockers have no certified complete revision here.
+				var layers = world.GetCustomMovementLayers();
+				for (var i = 1; i < layers.Length; i++)
+					if (layers[i] != null && layers[i].EnabledForLocomotor(locomotor.Info))
+						return finder.FindPath(self, source, target, check, HeuristicWeightPercentage, customCost, ignoreActor, inReverse, laneBias, pathFinderOverlay);
+
+				var key = new MovePathReuse.Key(world.WorldTick, self.ActorID, self.Owner, locomotor, source,
+					((Mobile)self.OccupiesSpace).ToSubCell, target, check, HeuristicWeightPercentage, laneBias, movePaths.Revision);
+				if (skipDuplicate && movePaths.Copy(key) is { } cached)
+				{
+#if CAMEO_DEV_LOGGING
+					if (OpenRA.Support.MoveSearchMetrics.Active)
+						OpenRA.Support.MoveSearchMetrics.Current.Reused++;
+#endif
+					return cached;
+				}
+
+				var result = finder.FindPath(self, source, target, check, HeuristicWeightPercentage, customCost, ignoreActor, inReverse, laneBias, pathFinderOverlay);
+				movePaths.Remember(key, result);
+				return result;
 			}
 
 			// Use a hierarchical path search, which performs a guided unidirectional search.
