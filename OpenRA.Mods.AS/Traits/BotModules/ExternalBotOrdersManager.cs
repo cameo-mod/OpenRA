@@ -21,10 +21,17 @@ namespace OpenRA.Mods.AS.Traits
 	/// <summary>Fog-honest current sight of a live actor; safe to share between bot consumers.</summary>
 	public static class BotOrderSight
 	{
+		internal static bool Admits(bool fogEnabled, bool exempt, bool visible, bool explored) =>
+			exempt || (fogEnabled ? visible : explored);
+
 		internal static bool CellVisible(Player viewer, CPos cell)
 		{
 			var shroud = viewer.Shroud;
-			return shroud != null && (shroud.FogEnabled ? shroud.IsVisible(cell) : shroud.IsExplored(cell));
+			if (shroud == null)
+				return false;
+
+			return shroud.FogEnabled ? Admits(true, false, shroud.IsVisible(cell), false) :
+				Admits(false, false, false, shroud.IsExplored(cell));
 		}
 
 		public static bool CanTarget(Player viewer, Actor candidate)
@@ -37,11 +44,11 @@ namespace OpenRA.Mods.AS.Traits
 
 			var relationship = candidate.Owner.RelationshipWith(viewer);
 			if (relationship == PlayerRelationship.Ally)
-				return true;
+				return Admits(false, true, false, false);
 
 			var visibility = candidate.Info.TraitInfoOrDefault<HiddenUnderShroudInfo>();
 			if (visibility != null && visibility.AlwaysVisibleRelationships.HasRelationship(relationship))
-				return true;
+				return Admits(false, true, false, false);
 
 			// Building cells are cached; Mobile.OccupiedCells allocates, so use its equivalent endpoints.
 			if (candidate.OccupiesSpace is Building building)
