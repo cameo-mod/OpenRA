@@ -232,7 +232,13 @@ namespace OpenRA.Mods.Common.Pathfinder
 
 				status = Graph[openQueue.Peek().Destination].Status;
 				if (status == CellStatus.Closed)
+				{
+#if CAMEO_DEV_LOGGING
+					if (OpenRA.Support.MoveSearchMetrics.Active)
+						OpenRA.Support.MoveSearchMetrics.Current.Stale++;
+#endif
 					openQueue.Pop();
+				}
 			}
 			while (status == CellStatus.Closed);
 
@@ -246,6 +252,10 @@ namespace OpenRA.Mods.Common.Pathfinder
 		/// <returns>The most promising node of the iteration.</returns>
 		CPos Expand()
 		{
+#if CAMEO_DEV_LOGGING
+			if (OpenRA.Support.MoveSearchMetrics.Active)
+				OpenRA.Support.MoveSearchMetrics.Current.Expanded++;
+#endif
 			var currentMinNode = openQueue.Pop().Destination;
 
 			var currentInfo = Graph[currentMinNode];
@@ -285,6 +295,10 @@ namespace OpenRA.Mods.Common.Pathfinder
 
 				var estimatedTotalCostToTarget = costSoFarToNeighbor + estimatedRemainingCostToTarget;
 				Graph[neighbor] = new CellInfo(CellStatus.Open, costSoFarToNeighbor, estimatedTotalCostToTarget, currentMinNode);
+#if CAMEO_DEV_LOGGING
+				if (OpenRA.Support.MoveSearchMetrics.Active)
+					OpenRA.Support.MoveSearchMetrics.Current.Relaxed++;
+#endif
 				openQueue.Add(new GraphConnection(neighbor, estimatedTotalCostToTarget));
 			}
 

@@ -123,6 +123,10 @@ namespace OpenRA.Mods.Common.Pathfinder
 			var validNeighbors = new List<GraphConnection>(directions.Length + (layer == 0 ? customMovementLayersEnabledForLocomotor : 1));
 			for (var i = 0; i < directions.Length; i++)
 			{
+#if CAMEO_DEV_LOGGING
+				if (OpenRA.Support.MoveSearchMetrics.Active)
+					OpenRA.Support.MoveSearchMetrics.Current.Edges++;
+#endif
 				var dir = directions[i];
 				var neighbor = position + dir;
 				if (!IsValidNeighbor(neighbor))
@@ -143,6 +147,10 @@ namespace OpenRA.Mods.Common.Pathfinder
 						if (cml == null || !cml.EnabledForLocomotor(locomotor.Info))
 							continue;
 
+#if CAMEO_DEV_LOGGING
+						if (OpenRA.Support.MoveSearchMetrics.Active)
+							OpenRA.Support.MoveSearchMetrics.Current.Edges++;
+#endif
 						var layerPosition = new CPos(position.X, position.Y, cml.Index);
 						if (!IsValidNeighbor(layerPosition))
 							continue;
@@ -157,6 +165,10 @@ namespace OpenRA.Mods.Common.Pathfinder
 			}
 			else
 			{
+#if CAMEO_DEV_LOGGING
+				if (OpenRA.Support.MoveSearchMetrics.Active)
+					OpenRA.Support.MoveSearchMetrics.Current.Edges++;
+#endif
 				var groundPosition = new CPos(position.X, position.Y, 0);
 				if (IsValidNeighbor(groundPosition))
 				{

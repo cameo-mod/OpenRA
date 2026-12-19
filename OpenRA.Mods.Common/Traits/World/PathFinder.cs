@@ -179,6 +179,10 @@ namespace OpenRA.Mods.Common.Traits
 			Actor self, List<CPos> sources, CPos target, BlockedByActor check,
 			Func<CPos, int> customCost, Actor ignoreActor, bool inReverse, bool laneBias)
 		{
+#if CAMEO_DEV_LOGGING
+			if (OpenRA.Support.MoveSearchMetrics.Active)
+				OpenRA.Support.MoveSearchMetrics.Current.Queries++;
+#endif
 			if (sources.Count == 0)
 				return NoPath;
 

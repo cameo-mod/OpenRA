@@ -179,6 +179,9 @@ namespace OpenRA.Support
 		/// <summary>Clears every counter, the slow records and the open-span state, and starts a new window.</summary>
 		public static void Reset()
 		{
+#if CAMEO_DEV_LOGGING
+			MoveSearchMetrics.Reset();
+#endif
 			depth = 0;
 			chainChild = 0;
 			chainDepth = 0;
@@ -673,6 +676,7 @@ namespace OpenRA.Support
 #if CAMEO_DEV_LOGGING
 			AddBotTickAggregate(lines);
 			AddGauges(lines);
+			MoveSearchMetrics.Drain(lines);
 #endif
 			ClearWindow();
 			return lines;
