@@ -22,7 +22,7 @@ namespace OpenRA.Support
 		public struct Sample
 		{
 			public uint Actor;
-			public int Tick, Activity, Parent, Policy, Length, Queries, Stale, Expanded, Edges, Relaxed, Matches, Mismatches, Reused;
+			public int Tick, Activity, Parent, Policy, Length, RawLength, MaxDepth, Queries, Stale, Expanded, Edges, Relaxed, Matches, Mismatches, Reused;
 			public bool AtGoal;
 			public Cause Trigger;
 			public long Start, Elapsed, Bytes;
@@ -40,12 +40,12 @@ namespace OpenRA.Support
 		{
 			if (++depth != 1)
 			{
-				dropped++;
+				current.MaxDepth = Math.Max(current.MaxDepth, depth);
 				return;
 			}
 
 			current = new Sample { Tick = self.World.WorldTick, Actor = self.ActorID, Activity = id, Parent = parent,
-				Trigger = cause, Policy = policy, Length = -1, Start = Stopwatch.GetTimestamp(), Bytes = GC.GetAllocatedBytesForCurrentThread() };
+				Trigger = cause, Policy = policy, Length = -1, RawLength = -1, MaxDepth = 1, Start = Stopwatch.GetTimestamp(), Bytes = GC.GetAllocatedBytesForCurrentThread() };
 		}
 
 		public static void End()
@@ -68,7 +68,7 @@ namespace OpenRA.Support
 			for (var i = 0; i < count; i++)
 			{
 				ref var r = ref Rows[i];
-				lines.Add(FormattableString.Invariant($"move_search tick={r.Tick} actor={r.Actor} activity={r.Activity} parent={r.Parent} cause={r.Trigger} policy={r.Policy} path={r.Length} at_goal={r.AtGoal} queries={r.Queries} pops={r.Expanded + r.Stale} stale={r.Stale} expanded={r.Expanded} edges={r.Edges} relaxed={r.Relaxed} matches={r.Matches} mismatch={r.Mismatches} reused={r.Reused} elapsed={r.Elapsed} frequency={Stopwatch.Frequency} bytes={r.Bytes}"));
+				lines.Add(FormattableString.Invariant($"move_search tick={r.Tick} actor={r.Actor} activity={r.Activity} parent={r.Parent} cause={r.Trigger} policy={r.Policy} path={r.Length} raw={r.RawLength} max_depth={r.MaxDepth} at_goal={r.AtGoal} queries={r.Queries} pops={r.Expanded + r.Stale} stale={r.Stale} expanded={r.Expanded} edges={r.Edges} relaxed={r.Relaxed} matches={r.Matches} mismatch={r.Mismatches} reused={r.Reused} elapsed={r.Elapsed} frequency={Stopwatch.Frequency} bytes={r.Bytes}"));
 			}
 
 			if (dropped > 0)

@@ -151,6 +151,10 @@ namespace OpenRA.Mods.Common.Activities
 		(bool AlreadyAtDestination, List<CPos> Path) EvalPath(BlockedByActor check)
 		{
 			var (alreadyAtDestination, path) = getPath(check);
+#if CAMEO_DEV_LOGGING
+			if (OpenRA.Support.MoveSearchMetrics.Active)
+				OpenRA.Support.MoveSearchMetrics.Current.RawLength = path.Count;
+#endif
 			path = path.TakeWhile(a => a != mobile.ToCell).ToList();
 			return (alreadyAtDestination, path);
 		}

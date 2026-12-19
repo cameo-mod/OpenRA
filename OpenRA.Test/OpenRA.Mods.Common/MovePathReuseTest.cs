@@ -43,6 +43,20 @@ namespace OpenRA.Test
 		}
 
 		[Test]
+		public void MissStorageDoesNotAllocateAfterSetup()
+		{
+			var cache = new MovePathReuse();
+			var cells = new System.Collections.Generic.List<CPos> { Query.To, Query.From };
+			cache.Remember(Query, cells);
+			var start = System.GC.GetAllocatedBytesForCurrentThread();
+			for (var i = 1; i <= 1024; i++)
+				cache.Remember(Query with { Tick = i }, cells);
+			var bytes = System.GC.GetAllocatedBytesForCurrentThread() - start;
+			Assert.That(bytes, Is.Zero);
+			Assert.That(cache.Copy(Query with { Tick = 1024 }), Is.EqualTo(cells));
+		}
+
+		[Test]
 		public void DynamicBlockersAndFailedOrOversizePathsNeverHit()
 		{
 			var cache = new MovePathReuse();
