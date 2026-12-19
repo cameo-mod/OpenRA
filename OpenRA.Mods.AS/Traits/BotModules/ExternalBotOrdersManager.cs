@@ -18,6 +18,11 @@ using OpenRA.Traits;
 
 namespace OpenRA.Mods.AS.Traits
 {
+	public interface IBotOrderFogPolicy
+	{
+		bool ExactFor(Player player);
+	}
+
 	[Desc("Allows the player to issue the orders from actors with " + nameof(IssueOrderToBot) + ". etc")]
 	public class ExternalBotOrdersManagerInfo : ConditionalTraitInfo
 	{
@@ -31,6 +36,25 @@ namespace OpenRA.Mods.AS.Traits
 		readonly World world;
 		readonly Player player;
 		readonly MersenneTwister random;
+		IBotOrderFogPolicy fogPolicy;
+		bool fogPolicyResolved;
+
+		bool ExactPolicy()
+		{
+			if (!fogPolicyResolved)
+			{
+				fogPolicy = player.PlayerActor.TraitOrDefault<IBotOrderFogPolicy>();
+				fogPolicyResolved = true;
+			}
+
+			return fogPolicy != null && fogPolicy.ExactFor(player);
+		}
+
+		// Disguise is visible to an ally of the true owner; an enemy sees the apparent owner.
+		public static PlayerRelationship ObservableRelationship(PlayerRelationship actual, PlayerRelationship apparent, bool disguised)
+		{
+			return disguised && actual == PlayerRelationship.Enemy ? apparent : actual;
+		}
 
 		public bool ManagerRunning { get; private set; }
 
@@ -54,6 +78,25 @@ namespace OpenRA.Mods.AS.Traits
 			return !targetTypes.IsEmpty && validTargets.Overlaps(targetTypes) && !invalidTargets.Overlaps(targetTypes);
 		}
 
+		bool IsPreferredVisibleTarget(Actor self, Actor a, PlayerRelationship validRelationships,
+			BitSet<TargetableType> validTargets, BitSet<TargetableType> invalidTargets)
+		{
+			if (a == null || !a.CanBeViewedByPlayer(self.Owner))
+				return false;
+
+			if (a == self || a.IsDead || !a.IsInWorld)
+				return false;
+
+			var effective = a.EffectiveOwner;
+			var actual = self.Owner.RelationshipWith(a.Owner);
+			var apparent = effective?.Owner != null ? self.Owner.RelationshipWith(effective.Owner) : actual;
+			if (!validRelationships.HasRelationship(ObservableRelationship(actual, apparent, effective?.Disguised == true)))
+				return false;
+
+			var targetTypes = a.GetEnabledTargetTypes();
+			return !targetTypes.IsEmpty && validTargets.Overlaps(targetTypes) && !invalidTargets.Overlaps(targetTypes);
+		}
+
 		public bool IsNotHiddenUnit(Actor self, Actor a)
 		{
 			var hasModifier = false;
@@ -71,17 +114,23 @@ namespace OpenRA.Mods.AS.Traits
 
 		public void AddEntry(Actor issuer, Order order, int chance)
 		{
+			ExactPolicy();
 			directEntries[issuer] = (order, chance);
 		}
 
 		public void AddEntryFromIssueOrderToBot(Actor issuer, IssueOrderToBotInfo info)
 		{
+			ExactPolicy();
 			issueOrderToBotEntries[issuer] = info;
 		}
 
 		public Order PhraseEntryFromIssueOrderToBot(Actor issuer, IssueOrderToBotInfo info)
 		{
-			if (issuer.IsDead || !issuer.IsInWorld || issuer.Owner != player || random.Next(100) > info.OrderChance)
+			if (issuer.IsDead || !issuer.IsInWorld || issuer.Owner != player)
+				return null;
+
+			var exact = ExactPolicy();
+			if (exact ? random.Next(100) >= info.OrderChance : random.Next(100) > info.OrderChance)
 				return null;
 
 			var subject = info.IsIssuerOwner ? issuer.Owner.PlayerActor : issuer;
@@ -90,7 +139,7 @@ namespace OpenRA.Mods.AS.Traits
 			if (info.TargetRangeInCell > 0)
 			{
 				var validActors = world.FindActorsInCircle(issuer.CenterPosition, WDist.FromCells(info.TargetRangeInCell))
-					.Where(a => IsPreferredTarget(issuer, a, info.ValidRelationships, info.ValidTargets, info.InvalidTargets) && IsNotHiddenUnit(issuer, a));
+					.Where(a => exact ? IsPreferredVisibleTarget(issuer, a, info.ValidRelationships, info.ValidTargets, info.InvalidTargets) : IsPreferredTarget(issuer, a, info.ValidRelationships, info.ValidTargets, info.InvalidTargets) && IsNotHiddenUnit(issuer, a));
 
 				Actor validActor = null;
 
@@ -133,7 +182,7 @@ namespace OpenRA.Mods.AS.Traits
 				if (entry.Key.IsDead || !entry.Key.IsInWorld || entry.Key.Owner != player)
 					continue;
 
-				if (random.Next(100) > entry.Value.Chance)
+				if (ExactPolicy() ? random.Next(100) >= entry.Value.Chance : random.Next(100) > entry.Value.Chance)
 					continue;
 
 				bot.QueueOrder(entry.Value.Order);
