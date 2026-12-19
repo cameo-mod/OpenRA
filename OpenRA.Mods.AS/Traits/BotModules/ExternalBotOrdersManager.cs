@@ -25,7 +25,7 @@ namespace OpenRA.Mods.AS.Traits
 
 	public interface IBotOrderFogReceipt
 	{
-		void DirectOrderRefused(string reason);
+		void TargetRefused(string reason);
 	}
 
 	[Desc("Allows the player to issue the orders from actors with " + nameof(IssueOrderToBot) + ". etc")]
@@ -83,6 +83,40 @@ namespace OpenRA.Mods.AS.Traits
 			return !targetTypes.IsEmpty && validTargets.Overlaps(targetTypes) && !invalidTargets.Overlaps(targetTypes);
 		}
 
+		bool CurrentlyVisible(Actor self, Actor candidate)
+		{
+			if (candidate == self)
+				return true;
+
+			var relationship = candidate.Owner.RelationshipWith(player);
+			if (relationship == PlayerRelationship.Ally)
+				return true;
+
+			var visibility = candidate.Info.TraitInfoOrDefault<HiddenUnderShroudInfo>();
+			if (visibility != null && visibility.AlwaysVisibleRelationships.HasRelationship(relationship))
+				return true;
+
+			// Building cells are cached; Mobile.OccupiedCells allocates, so use its equivalent endpoints.
+			if (candidate.OccupiesSpace is Building building)
+			{
+				foreach (var (cell, _) in building.OccupiedCells())
+					if (player.Shroud.IsVisible(cell))
+						return true;
+
+				return false;
+			}
+
+			if (candidate.OccupiesSpace is Mobile mobile)
+			{
+				if (player.Shroud.IsVisible(mobile.ToCell))
+					return true;
+
+				return mobile.FromCell != mobile.ToCell && !mobile.Info.LocomotorInfo.SharesCell && player.Shroud.IsVisible(mobile.FromCell);
+			}
+
+			return candidate.OccupiesSpace != null && player.Shroud.IsVisible(candidate.Location);
+		}
+
 		bool IsPreferredVisibleTarget(Actor self, Actor a, PlayerRelationship validRelationships,
 			BitSet<TargetableType> validTargets, BitSet<TargetableType> invalidTargets)
 		{
@@ -91,6 +125,12 @@ namespace OpenRA.Mods.AS.Traits
 
 			if (a == self || a.IsDead || !a.IsInWorld)
 				return false;
+
+			if (!CurrentlyVisible(self, a))
+			{
+				(fogPolicy as IBotOrderFogReceipt)?.TargetRefused("candidate_fogged");
+				return false;
+			}
 
 			var effective = a.EffectiveOwner;
 			var actual = self.Owner.RelationshipWith(a.Owner);
@@ -135,7 +175,7 @@ namespace OpenRA.Mods.AS.Traits
 				var target = order.Target;
 				var type = target.Type;
 				var isSelf = type == TargetType.Actor && target.Actor == issuer;
-				var actorVisible = type == TargetType.Actor && !isSelf && target.Actor.CanBeViewedByPlayer(player);
+				var actorVisible = type == TargetType.Actor && !isSelf && target.Actor.CanBeViewedByPlayer(player) && CurrentlyVisible(issuer, target.Actor);
 				var cellVisible = false;
 				if (type == TargetType.Terrain)
 				{
@@ -147,7 +187,7 @@ namespace OpenRA.Mods.AS.Traits
 
 				if (refusal != null)
 				{
-					(fogPolicy as IBotOrderFogReceipt)?.DirectOrderRefused(refusal);
+					(fogPolicy as IBotOrderFogReceipt)?.TargetRefused(refusal);
 					return;
 				}
 			}
