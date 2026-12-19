@@ -118,9 +118,43 @@ namespace OpenRA.Mods.Common.Activities
 			this.targetLineColor = targetLineColor;
 		}
 
+#if CAMEO_DEV_LOGGING
+		internal int SearchParent;
+		int searchId;
+
+		(bool AlreadyAtDestination, List<CPos> Path) TracePath(Actor self, BlockedByActor check, OpenRA.Support.MoveSearchMetrics.Cause cause)
+		{
+			if (!OpenRA.Support.SimAgg.Enabled)
+				return EvalPath(check);
+
+			if (searchId == 0)
+				searchId = OpenRA.Support.MoveSearchMetrics.NextId();
+			OpenRA.Support.MoveSearchMetrics.Begin(self, searchId, SearchParent, cause, (int)check);
+			try
+			{
+				var result = EvalPath(check);
+				if (OpenRA.Support.MoveSearchMetrics.Active)
+				{
+					OpenRA.Support.MoveSearchMetrics.Current.Length = result.Path.Count;
+					OpenRA.Support.MoveSearchMetrics.Current.AtGoal = result.AlreadyAtDestination;
+				}
+
+				return result;
+			}
+			finally
+			{
+				OpenRA.Support.MoveSearchMetrics.End();
+			}
+		}
+#endif
+
 		(bool AlreadyAtDestination, List<CPos> Path) EvalPath(BlockedByActor check)
 		{
 			var (alreadyAtDestination, path) = getPath(check);
+#if CAMEO_DEV_LOGGING
+			if (OpenRA.Support.MoveSearchMetrics.Active)
+				OpenRA.Support.MoveSearchMetrics.Current.RawLength = path.Count;
+#endif
 			path = path.TakeWhile(a => a != mobile.ToCell).ToList();
 			return (alreadyAtDestination, path);
 		}
@@ -139,7 +173,11 @@ namespace OpenRA.Mods.Common.Activities
 			// TODO: Change this to BlockedByActor.Stationary after improving the local avoidance behaviour
 			foreach (var check in PathSearchOrder)
 			{
+#if CAMEO_DEV_LOGGING
+				(alreadyAtDestination, path) = TracePath(self, check, OpenRA.Support.MoveSearchMetrics.Cause.Initial);
+#else
 				(alreadyAtDestination, path) = EvalPath(check);
+#endif
 				if (alreadyAtDestination || path.Count > 0)
 					return;
 			}
@@ -262,7 +300,11 @@ namespace OpenRA.Mods.Common.Activities
 			// Something else might have moved us, so the path is no longer valid.
 			if (!Util.AreAdjacentCells(mobile.ToCell, nextCell))
 			{
+#if CAMEO_DEV_LOGGING
+				(alreadyAtDestination, path) = TracePath(self, BlockedByActor.Immovable, OpenRA.Support.MoveSearchMetrics.Cause.Displaced);
+#else
 				(alreadyAtDestination, path) = EvalPath(BlockedByActor.Immovable);
+#endif
 				return (null, false);
 			}
 
@@ -303,7 +345,11 @@ namespace OpenRA.Mods.Common.Activities
 				// There is no point in waiting for the other actor to move if it is incapable of moving.
 				if (!mobile.CanEnterCell(nextCell, ignoreActor, BlockedByActor.Immovable))
 				{
+#if CAMEO_DEV_LOGGING
+					(alreadyAtDestination, path) = TracePath(self, BlockedByActor.Immovable, OpenRA.Support.MoveSearchMetrics.Cause.Blocked);
+#else
 					(alreadyAtDestination, path) = EvalPath(BlockedByActor.Immovable);
+#endif
 					return (null, false);
 				}
 
@@ -329,7 +375,11 @@ namespace OpenRA.Mods.Common.Activities
 
 				// Calculate a new path
 				mobile.RemoveInfluence();
+#if CAMEO_DEV_LOGGING
+				var (_, newPath) = TracePath(self, BlockedByActor.All, OpenRA.Support.MoveSearchMetrics.Cause.WithoutSelf);
+#else
 				var (_, newPath) = EvalPath(BlockedByActor.All);
+#endif
 				mobile.AddInfluence();
 
 				if (newPath.Count != 0)

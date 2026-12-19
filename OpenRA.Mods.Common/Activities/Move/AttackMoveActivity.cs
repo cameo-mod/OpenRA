@@ -20,6 +20,20 @@ namespace OpenRA.Mods.Common.Activities
 {
 	public class AttackMoveActivity : Activity, IResponsiveMoveTarget
 	{
+#if CAMEO_DEV_LOGGING
+		int searchParent;
+		Activity TagMove(Activity activity)
+		{
+			if (OpenRA.Support.SimAgg.Enabled && activity is Move move)
+			{
+				if (searchParent == 0)
+					searchParent = OpenRA.Support.MoveSearchMetrics.NextId();
+				move.SearchParent = searchParent;
+			}
+
+			return activity;
+		}
+#endif
 		readonly Func<Activity> getMove;
 		readonly bool isAssaultMove;
 		readonly AutoTarget autoTarget;
@@ -43,7 +57,11 @@ namespace OpenRA.Mods.Common.Activities
 		{
 			if (attackMove == null || autoTarget == null)
 			{
+#if CAMEO_DEV_LOGGING
+				QueueChild(TagMove(getMove()));
+#else
 				QueueChild(getMove());
+#endif
 				return;
 			}
 
@@ -93,7 +111,11 @@ namespace OpenRA.Mods.Common.Activities
 				if (ChildActivity == null)
 				{
 					runningMoveActivity = true;
+#if CAMEO_DEV_LOGGING
+					QueueChild(TagMove(getMove()));
+#else
 					QueueChild(getMove());
+#endif
 				}
 			}
 
