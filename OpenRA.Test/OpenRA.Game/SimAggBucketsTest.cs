@@ -250,7 +250,7 @@ namespace OpenRA.Test
 
 			var lines = SimAgg.TakeWindow(0, null);
 			Assert.That(lines.First(l => l.StartsWith("bot_tick_agg ticks=", StringComparison.Ordinal)), Does.StartWith("bot_tick_agg ticks=1 "));
-			Assert.That(lines.First(l => l.StartsWith("window ", StringComparison.Ordinal)), Does.Contains(" world_ticks=1 "));
+			Assert.That(lines.First(l => l.StartsWith("window ", StringComparison.Ordinal)), Does.Contain(" world_ticks=1 "));
 		}
 #endif
 	}
