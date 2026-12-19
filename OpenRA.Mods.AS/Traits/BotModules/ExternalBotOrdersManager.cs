@@ -177,13 +177,14 @@ namespace OpenRA.Mods.AS.Traits
 			return !hasModifier;
 		}
 
-		public static string DirectTargetRefusal(TargetType type, bool isSelf, bool actorVisible, bool cellVisible)
+		public static string DirectTargetRefusal(TargetType type, bool isSelf, bool actorVisible, bool cellVisible, bool hasActor)
 		{
 			return type switch
 			{
 				TargetType.Actor when !isSelf && !actorVisible => "direct_actor_unverified",
 				TargetType.Terrain when !cellVisible => "direct_location_unverified",
 				TargetType.FrozenActor => "direct_frozen_unverified",
+				TargetType.Invalid when hasActor => "direct_actor_unverified",
 				_ => null
 			};
 		}
@@ -203,7 +204,7 @@ namespace OpenRA.Mods.AS.Traits
 					cellVisible = world.Map.Contains(cell) && BotOrderSight.CellVisible(player, cell);
 				}
 
-				var refusal = DirectTargetRefusal(type, isSelf, actorVisible, cellVisible);
+				var refusal = DirectTargetRefusal(type, isSelf, actorVisible, cellVisible, target.Actor != null);
 
 				if (refusal != null)
 				{
