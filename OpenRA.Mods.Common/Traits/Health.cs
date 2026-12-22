@@ -60,6 +60,7 @@ namespace OpenRA.Mods.Common.Traits
 		INotifyKilled[] notifyKilled;
 		INotifyKilled[] notifyKilledPlayer;
 		IPhysicalStateShield[] physicalStateShields;
+		IHitAbsorber[] hitAbsorbers;
 
 		public int DisplayHP { get; private set; }
 
@@ -114,6 +115,7 @@ namespace OpenRA.Mods.Common.Traits
 			damageModifiers = self.TraitsImplementing<IDamageModifier>().ToArray();
 			damageModifiersPlayer = self.Owner.PlayerActor.TraitsImplementing<IDamageModifier>().ToArray();
 			physicalStateShields = self.TraitsImplementing<IPhysicalStateShield>().ToArray();
+			hitAbsorbers = self.TraitsImplementing<IHitAbsorber>().ToArray();
 			notifyKilled = self.TraitsImplementing<INotifyKilled>().ToArray();
 			notifyKilledPlayer = self.Owner.PlayerActor.TraitsImplementing<INotifyKilled>().ToArray();
 		}
@@ -167,6 +169,11 @@ namespace OpenRA.Mods.Common.Traits
 
 			var projectileType = damage.ProjectileType;
 
+			// Facts about this impact for the hit absorbers, kept here because the damage object is replaced below.
+			// Built only for an actor with an absorber; an incoming mark is carried either way.
+			var record = !ignoreModifiers && damage.Value > 0 && hitAbsorbers?.Length > 0
+				? new DamageRecord(damage.Value, false) : damage.Record;
+
 			// Apply any damage modifiers
 			if (!ignoreModifiers && damage.Value > 0)
 			{
@@ -190,26 +197,32 @@ namespace OpenRA.Mods.Common.Traits
 				damage = new Damage((int)appliedDamage, damage.DamageTypes, projectileType);
 			}
 
-			if (damage.Value > 0 && physicalStateShields != null && physicalStateShields.Length > 0)
+			damage = AbsorbByPhysicalStateShields(self, attacker, damage);
+
+			var offered = damage;
+			if (damage.Value > 0 && hitAbsorbers?.Length > 0)
 			{
-				foreach (var shield in physicalStateShields)
-				{
-					damage = shield.AbsorbDamage(self, attacker, damage);
-					if (damage.Value <= 0)
-					{
-						damage = new Damage(0, damage.DamageTypes, damage.ProjectileType);
-						break;
-					}
-				}
+				offered = damage = new Damage(damage.Value, damage.DamageTypes, damage.ProjectileType, record);
+				foreach (var absorber in hitAbsorbers)
+					damage = absorber.AbsorbHit(self, attacker, damage);
+
+				// A modified hit can reach an absorber scaled down, so what it lets through is a new
+				// amount that the physical state shields have not seen at this size.
+				if (!ignoreModifiers && damage != offered)
+					damage = AbsorbByPhysicalStateShields(self, attacker, damage);
 			}
 
 			HP = (HP - damage.Value).Clamp(0, MaxHP);
 
+			// A shot that an absorber took in full is still reported, so the target reacts to it. A shield's
+			// overflow is not a second shot: it reports only what gets through, which experience is paid on.
+			var reported = damage.Value > 0 || record?.ShieldOverflow == true ? damage : offered;
+
 			var ai = new AttackInfo
 			{
 				Attacker = attacker,
-				Damage = damage,
-				ProjectileType = damage.ProjectileType,
+				Damage = reported,
+				ProjectileType = reported.ProjectileType,
 				DamageState = DamageState,
 				PreviousDamageState = oldState,
 			};
@@ -241,6 +254,21 @@ namespace OpenRA.Mods.Common.Traits
 				if (RemoveOnDeath)
 					self.Dispose();
 			}
+		}
+
+		Damage AbsorbByPhysicalStateShields(Actor self, Actor attacker, Damage damage)
+		{
+			if (damage.Value <= 0 || physicalStateShields == null)
+				return damage;
+
+			foreach (var shield in physicalStateShields)
+			{
+				damage = shield.AbsorbDamage(self, attacker, damage);
+				if (damage.Value <= 0)
+					return new Damage(0, damage.DamageTypes, damage.ProjectileType);
+			}
+
+			return damage;
 		}
 
 		public void Kill(Actor self, Actor attacker, BitSet<DamageType> damageTypes)

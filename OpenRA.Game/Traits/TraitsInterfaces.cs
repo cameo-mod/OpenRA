@@ -89,17 +89,40 @@ namespace OpenRA.Traits
 		public string ProjectileType;
 	}
 
+	/// <summary>Optional facts about one impact that travel with its damage. Most damage has none.</summary>
+	public sealed class DamageRecord
+	{
+		/// <summary>The amount before the damage modifiers; null when none were applied.</summary>
+		public readonly int? Unmodified;
+
+		/// <summary>True for what a broken shield passes on.</summary>
+		public readonly bool ShieldOverflow;
+
+		public DamageRecord(int? unmodified, bool shieldOverflow)
+		{
+			Unmodified = unmodified;
+			ShieldOverflow = shieldOverflow;
+		}
+	}
+
 	public class Damage
 	{
 		public readonly int Value;
 		public readonly BitSet<DamageType> DamageTypes;
 		public readonly string ProjectileType;
+		public readonly DamageRecord Record;
 
 		public Damage(int damage, BitSet<DamageType> damageTypes, string projectileType = null)
 		{
 			Value = damage;
 			DamageTypes = damageTypes;
 			ProjectileType = projectileType;
+		}
+
+		public Damage(int damage, BitSet<DamageType> damageTypes, string projectileType, DamageRecord record)
+			: this(damage, damageTypes, projectileType)
+		{
+			Record = record;
 		}
 
 		public Damage(int damage, string projectileType = null)

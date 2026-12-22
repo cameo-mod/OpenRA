@@ -137,6 +137,20 @@ namespace OpenRA.Mods.Common.Traits
 		void ResupplyTick(Actor host, Actor target, ResupplyType types);
 	}
 
+	/// <summary>
+	/// Optional world trait: a step that ground units complete before they enter a repair building, for example a queue.
+	/// Without such a trait every unit goes straight to the building.
+	/// </summary>
+	[RequireExplicitImplementation]
+	public interface IRepairApproach
+	{
+		/// <summary>
+		/// Called when a unit accepts a repair order, before its current activity is cancelled.
+		/// The returned activity runs in front of the unit's own Resupply. Null = no such step for this unit and building.
+		/// </summary>
+		Activity BeforeResupply(Actor self, Actor host, bool queued);
+	}
+
 	[RequireExplicitImplementation]
 	public interface INotifyTakeOff { void TakeOff(Actor self); }
 	[RequireExplicitImplementation]
@@ -452,6 +466,11 @@ namespace OpenRA.Mods.Common.Traits
 	{
 		Damage AbsorbDamage(Actor self, Actor attacker, Damage damage);
 	}
+
+	/// <summary>Takes part of a hit before health does. Runs after the physical state shields;
+	/// damage.Record carries the facts of the impact.</summary>
+	[RequireExplicitImplementation]
+	public interface IHitAbsorber { Damage AbsorbHit(Actor self, Actor attacker, Damage damage); }
 
 	[RequireExplicitImplementation]
 	public interface IDamageModifier { int GetDamageModifier(Actor attacker, Damage damage); }

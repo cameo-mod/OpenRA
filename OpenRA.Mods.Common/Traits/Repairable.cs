@@ -136,7 +136,17 @@ namespace OpenRA.Mods.Common.Traits
 			if (!CanRepairAt(order.Target.Actor) || (!CanRepair() && !CanRearm()))
 				return;
 
-			self.QueueActivity(order.Queued, new Resupply(self, order.Target.Actor, new WDist(512)));
+			var host = order.Target.Actor;
+			var approach = self.World.WorldActor.TraitsImplementing<IRepairApproach>().FirstOrDefault()?.BeforeResupply(self, host, order.Queued);
+			var resupply = new Resupply(self, host, new WDist(512));
+			if (approach != null)
+			{
+				self.QueueActivity(order.Queued, approach);
+				self.QueueActivity(resupply);
+			}
+			else
+				self.QueueActivity(order.Queued, resupply);
+
 			self.ShowTargetLines();
 		}
 

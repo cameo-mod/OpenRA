@@ -196,7 +196,8 @@ namespace OpenRA.Mods.AS.Traits
 
 			if (excessDamage > 0 && !Info.BlockExcessDamage)
 			{
-				var hullDamage = new Damage(excessDamage, damageTypes, e.Damage.ProjectileType);
+				var record = new DamageRecord(null, true);
+				var hullDamage = new Damage(excessDamage, damageTypes, e.Damage.ProjectileType, record);
 
 				health?.InflictDamage(self, e.Attacker, hullDamage, true);
 			}
