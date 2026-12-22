@@ -27,6 +27,9 @@ namespace OpenRA.Mods.Common.Traits
 	{
 		readonly List<Watcher> watchers = [];
 
+		// PERF-PREREQ-SCAN-01: the owned prerequisites of one bot visit. Closed (the default) every question scans the world, as before.
+		readonly OwnedPrerequisiteVisit ownedVisit = new();
+
 		public TechTree(ActorInitializer init)
 		{
 			Owner = init.Self.Owner;
@@ -36,6 +39,8 @@ namespace OpenRA.Mods.Common.Traits
 
 		public void ActorChanged(Actor a)
 		{
+			// PERF-PREREQ-SCAN-01: any actor that enters, leaves or reports a change drops the visit's answer, whoever owns it.
+			ownedVisit.Invalidate();
 			var bis = a.Info.TraitInfos<BuildableInfo>();
 			if (a.Owner == Owner && (a.Info.HasTraitInfo<ITechTreePrerequisiteInfo>() || bis.Any(bi => bi.BuildLimit > 0)))
 				Update();
@@ -43,6 +48,7 @@ namespace OpenRA.Mods.Common.Traits
 
 		public void Update()
 		{
+			ownedVisit.Invalidate();
 			var ownedPrerequisites = GatherOwnedPrerequisites(Owner);
 			foreach (var w in watchers)
 				w.Update(ownedPrerequisites);
@@ -63,9 +69,30 @@ namespace OpenRA.Mods.Common.Traits
 			watchers.RemoveAll(x => x.RegisteredBy == tte);
 		}
 
+		/// <summary>
+		/// PERF-PREREQ-SCAN-01: opens the scope of one bot visit for this player. Inside it the first HasPrerequisites scans the world and the
+		/// later ones read that answer, until an actor change, Update, EndVisit or the next world tick drops it. Not nested: a second call restarts.
+		/// </summary>
+		public void BeginVisit()
+		{
+			ownedVisit.Begin(Owner?.World.WorldTick ?? -1);
+		}
+
+		public void EndVisit()
+		{
+#if CAMEO_DEV_LOGGING
+			// DEV proof of the scope: the answer still held at the end of the visit must equal a fresh scan.
+			var kept = ownedVisit.Cached(Owner?.World.WorldTick ?? -1);
+			if (kept != null && !OwnedPrerequisiteVisit.Same(kept, GatherOwnedPrerequisites(Owner)))
+				Log.Write("debug", $"PREREQ-SCAN-01 MISMATCH player={Owner.InternalName} tick={Owner.World.WorldTick}");
+#endif
+			ownedVisit.End();
+		}
+
 		public bool HasPrerequisites(IEnumerable<string> prerequisites)
 		{
-			var ownedPrereqs = GatherOwnedPrerequisites(Owner);
+			var tick = Owner?.World.WorldTick ?? -1;
+			var ownedPrereqs = ownedVisit.Cached(tick) ?? ownedVisit.Keep(tick, GatherOwnedPrerequisites(Owner));
 			return prerequisites.All(p => !(p.Replace("~", "").StartsWith('!')
 					^ !ownedPrereqs.ContainsKey(p.Replace("!", "").Replace("~", ""))));
 		}
