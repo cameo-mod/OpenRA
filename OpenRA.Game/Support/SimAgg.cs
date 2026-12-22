@@ -144,6 +144,96 @@ namespace OpenRA.Support
 		static int gcStartGen1;
 		static int gcStartGen2;
 
+#if CAMEO_DEV_LOGGING
+		// One synchronous action at a time. Never retain actors or issue a second SimAgg span.
+		[ThreadStatic]
+		static Boarding boarding;
+
+		public struct Boarding
+		{
+			readonly record struct Stamp(long Wall, long Pause, long Jit)
+			{
+				public static Stamp Read() => new(Stopwatch.GetTimestamp(), GC.GetTotalPauseDuration().Ticks,
+					System.Runtime.JitInfo.GetCompilationTime(currentThread: true).Ticks);
+			}
+
+			int tick;
+			string passenger, host, outcome;
+			Stamp start, guards, loading, load, remove;
+
+			public Boarding(int worldTick)
+			{
+				this = default;
+				if (Enabled && worldTick > 10)
+				{
+					tick = worldTick;
+					start = Stamp.Read();
+				}
+			}
+
+			public void Guarded()
+			{
+				if (tick != 0)
+					guards = Stamp.Read();
+			}
+
+			public void Notified()
+			{
+				if (tick != 0)
+					loading = Stamp.Read();
+			}
+
+			public void Loaded()
+			{
+				if (tick != 0)
+					load = Stamp.Read();
+			}
+
+			public void Finish(Actor rider, Actor target, string result)
+			{
+				if (tick == 0)
+					return;
+
+				remove = Stamp.Read();
+				if (guards.Wall == 0)
+					guards = loading = load = remove;
+
+				passenger = rider.Info.Name;
+				host = target.Info.Name;
+				outcome = result;
+				boarding = this;
+			}
+
+			static long Us(long ticks) => ticks * 1000000L / Stopwatch.Frequency;
+
+			static string Phase(string name, Stamp a, Stamp b) => FormattableString.Invariant(
+				$" {name}_us={Us(b.Wall - a.Wall)} {name}_gc_us={(b.Pause - a.Pause) / 10} {name}_jit_us={(b.Jit - a.Jit) / 10}");
+
+			internal static void Flush(long parentStart, long elapsed)
+			{
+				if (boarding.tick == 0)
+					return;
+
+				var row = boarding;
+				boarding = default;
+				// Exclude a stale marker from an unmeasured disposal drain.
+				if (row.start.Wall < parentStart || elapsed * 1000L < 5L * Stopwatch.Frequency)
+					return;
+
+				WriteSlow(row, elapsed);
+			}
+
+			static void WriteSlow(Boarding row, long elapsed)
+			{
+				var rest = elapsed - (row.remove.Wall - row.start.Wall);
+				Log.Write("debug", FormattableString.Invariant(
+					$"RIDE-BOARD tick={row.tick} passenger={row.passenger} host={row.host} outcome={row.outcome} parent_us={Us(elapsed)} rest_us={Us(rest)}")
+					+ Phase("guards", row.start, row.guards) + Phase("loading", row.guards, row.loading)
+					+ Phase("load", row.loading, row.load) + Phase("remove", row.load, row.remove));
+			}
+		}
+
+#endif
 		public static bool Enabled => enabled;
 #if CAMEO_DEV_LOGGING
 		/// <summary>DEV only: how many spans are open on the span stack. Tests use it to check that a flush leaves open spans alone.</summary>
@@ -278,6 +368,10 @@ namespace OpenRA.Support
 				return;
 
 			Record(pass, SlotFor(type), incl, Math.Max(0, incl - child));
+#if CAMEO_DEV_LOGGING
+			if (pass == SimPass.FrameEnd)
+				Boarding.Flush(start, incl);
+#endif
 		}
 
 		/// <summary>The type that identifies a frame-end action: its closure class (nested in the declaring type) or its declaring type.</summary>

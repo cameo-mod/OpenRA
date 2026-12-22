@@ -11,6 +11,9 @@
 
 using OpenRA.Mods.Common.Traits;
 using OpenRA.Primitives;
+#if CAMEO_DEV_LOGGING
+using OpenRA.Support;
+#endif
 using OpenRA.Traits;
 
 namespace OpenRA.Mods.Common.Activities
@@ -59,22 +62,58 @@ namespace OpenRA.Mods.Common.Activities
 		{
 			self.World.AddFrameEndTask(w =>
 			{
+#if CAMEO_DEV_LOGGING
+				var timing = new SimAgg.Boarding(w.WorldTick);
+#endif
 				if (self.IsDead)
+#if CAMEO_DEV_LOGGING
+				{
+					timing.Finish(self, targetActor, "dead");
+#endif
 					return;
+#if CAMEO_DEV_LOGGING
+				}
+#endif
 
 				// Make sure the target hasn't changed while entering
 				// OnEnterComplete is only called if targetActor is alive
 				if (targetActor != enterActor)
+#if CAMEO_DEV_LOGGING
+				{
+					timing.Finish(self, targetActor, "changed_host");
+#endif
 					return;
+#if CAMEO_DEV_LOGGING
+				}
+#endif
 
 				if (!enterCargo.CanLoad(self))
+#if CAMEO_DEV_LOGGING
+				{
+					timing.Finish(self, targetActor, "cannot_load");
+#endif
 					return;
+#if CAMEO_DEV_LOGGING
+				}
+#endif
 
+#if CAMEO_DEV_LOGGING
+				timing.Guarded();
+#endif
 				foreach (var inl in targetActor.TraitsImplementing<INotifyLoadCargo>())
 					inl.Loading(self);
 
+#if CAMEO_DEV_LOGGING
+				timing.Notified();
+#endif
 				enterCargo.Load(enterActor, self);
+#if CAMEO_DEV_LOGGING
+				timing.Loaded();
+#endif
 				w.Remove(self);
+#if CAMEO_DEV_LOGGING
+				timing.Finish(self, targetActor, "boarded");
+#endif
 			});
 		}
 
