@@ -11,7 +11,9 @@
 
 using System;
 using System.Collections.Frozen;
-using System.Linq;
+using System.Collections.Generic;
+using System.Diagnostics;
+using OpenRA.Graphics;
 using OpenRA.Support;
 using OpenRA.Traits;
 
@@ -42,8 +44,21 @@ namespace OpenRA.Mods.Common.Traits
 		[Desc("The size (in cells) of half of the side length of the indice (in square).")]
 		public readonly int ResourceMapStrideRadius = 12;
 
-		[Desc("A region not refreshed for more than this many full cycles (regions x refresh interval) reads as Partial instead of Ready.")]
-		public readonly int RegionStaleCycles = 2;
+		[Desc("A region not refreshed for more than this many full cycles (regions x refresh interval) reads as Partial instead of Ready.",
+			"The refresh order visits every region within two cycles even under a constant stream of early refreshes, so 2 would sit exactly on that bound.")]
+		public readonly int RegionStaleCycles = 3;
+
+		[Desc("At most this many regions are captured per tick: every cell of the region that is visible is recorded in the observation memory.")]
+		public readonly int ObservationCapturesPerTick = 1;
+
+		[Desc("A region reads Ready only when at least this percent of the cells its refresh scans were observed (seen while visible at least once).")]
+		public readonly int RegionReadyObservedPercent = 90;
+
+		[Desc("A region reads Ready only when it was seen visible within this many ticks (units are not remembered, so an old sight says little about them).")]
+		public readonly int RegionVisibleFreshTicks = 1500;
+
+		[Desc("Measure the time of the shroud event handler and of each capture batch (for the DEV build's slow-call rows). Off in release.")]
+		public readonly bool ObservationTiming = false;
 
 		public override object Create(ActorInitializer init) { return new ResourceMapBotModule(init.Self, this); }
 
@@ -61,6 +76,15 @@ namespace OpenRA.Mods.Common.Traits
 
 			if (RegionStaleCycles <= 0)
 				throw new YamlException("RegionStaleCycles must be greater than zero.");
+
+			if (ObservationCapturesPerTick <= 0)
+				throw new YamlException("ObservationCapturesPerTick must be greater than zero.");
+
+			if (RegionReadyObservedPercent <= 0 || RegionReadyObservedPercent > 100)
+				throw new YamlException("RegionReadyObservedPercent must be between 1 and 100.");
+
+			if (RegionVisibleFreshTicks <= 0)
+				throw new YamlException("RegionVisibleFreshTicks must be greater than zero.");
 		}
 	}
 
@@ -95,8 +119,27 @@ namespace OpenRA.Mods.Common.Traits
 		/// <summary>The world tick of the last refresh of this region. -1 = never refreshed.</summary>
 		public int LastRefreshTick = -1;
 
-		/// <summary>Kept up to date by the module after each refresh. Not Ready until the region has been refreshed once.</summary>
+		/// <summary>Kept up to date by the module once per refresh interval. NotReady until the region has been refreshed and observed.</summary>
 		public RegionKnowledge Knowledge;
+
+		/// <summary>Cells the last refresh scanned (the scan circle). The denominator of coverage.</summary>
+		public int ScanCellCount;
+
+		/// <summary>Of those, cells the player has observed (seen while visible at least once): visible now, or remembered. Never merely explored.</summary>
+		public int ObservedCellCount;
+
+		/// <summary>Of those, cells visible at the last refresh.</summary>
+		public int VisibleCellCount;
+
+		/// <summary>Resource cells counted from memory only (fogged, seen before). Resource cells in view are <c>ResourceCellsCount - RememberedResourceCells</c>.</summary>
+		public int RememberedResourceCells;
+
+		/// <summary>The world tick this region was last seen with at least one visible cell. -1 = never.</summary>
+		public int LastVisibleTick = -1;
+
+		/// <summary>Of the enemy counts, those that come from remembered (frozen) actors rather than from actors in view right now.</summary>
+		public int RememberedEnemyUnitCount;
+		public int RememberedEnemyBaseCount;
 
 		public ResourceIndice(int2 indiceIndex, CPos indiceCenter)
 		{
@@ -142,6 +185,10 @@ namespace OpenRA.Mods.Common.Traits
 		public int FriendlyBaseCount;
 		public int FriendlyUnitCount;
 
+		/// <summary>Subsets of the enemy counts that came from REMEMBERED (frozen) actors. A unit is never remembered: only structures have frozen copies.</summary>
+		public int RememberedEnemyUnitCount;
+		public int RememberedEnemyBaseCount;
+
 		/// <summary>Counts one actor. Only enemies and allies (the own player is an ally) are counted; the own refinery and harvester counts are the caller's own-owner tests.</summary>
 		public void Count(PlayerRelationship relationship, bool isBaseBuilding, bool isOwnRefinery, bool isOwnHarvester)
 		{
@@ -166,9 +213,80 @@ namespace OpenRA.Mods.Common.Traits
 					PlayerHarvesterCount++;
 			}
 		}
+
+		/// <summary>
+		/// Counts an actor of the LIVE world only if the player can see it right now (<c>Actor.CanBeViewedByPlayer</c>): an actor in the
+		/// fog or the shroud contributes nothing. The caller passes the viewable fact; nothing here reads who is rendering (D-C1).
+		/// </summary>
+		public void CountLive(PlayerRelationship relationship, bool viewable, bool isBaseBuilding, bool isOwnRefinery, bool isOwnHarvester)
+		{
+			if (viewable)
+				Count(relationship, isBaseBuilding, isOwnRefinery, isOwnHarvester);
+		}
+
+		/// <summary>
+		/// Counts a REMEMBERED (frozen) enemy actor (E1, E2): never an allied or own frozen copy, and never one already counted live.
+		/// The remembered counts are kept as subsets so a reader can tell "seen now" from "remembered".
+		/// </summary>
+		public void CountRemembered(PlayerRelationship rememberedOwner, bool isBaseBuilding, bool backingAlive, bool backingViewable)
+		{
+			if (!ResourceRegionMath.ShouldCountRemembered(rememberedOwner, backingAlive, backingViewable))
+				return;
+
+			if (isBaseBuilding)
+			{
+				EnemyBaseCount++;
+				RememberedEnemyBaseCount++;
+			}
+			else
+			{
+				EnemyUnitCount++;
+				RememberedEnemyUnitCount++;
+			}
+		}
 	}
 
-	public class ResourceMapBotModule : IBotTick
+	/// <summary>
+	/// Work done by the observation path in one window (between two bot ticks). The counts are always kept; the timestamp sums are filled
+	/// only when <see cref="ResourceMapBotModuleInfo.ObservationTiming"/> is on, so a release build pays no timing cost. A DEV logger turns the
+	/// sums into its slow-call row (<see cref="Stopwatch.Frequency"/> ticks per second); the engine writes no rows.
+	/// </summary>
+	public struct ObservationStats
+	{
+		/// <summary>How many times the shroud-changed handler ran. It fires once per changed cell, so a big reveal is hundreds of calls.</summary>
+		public int HandlerCalls;
+
+		/// <summary>The summed time of all handler calls in the window (the handler's total per tick, not the cost of one call).</summary>
+		public long HandlerTimestampTicks;
+
+		public int CapturedRegions;
+		public long CaptureTimestampTicks;
+
+		/// <summary>The most regions waiting in the capture queue at any point of the window (it starts at the backlog the window began with). A queued
+		/// region ignores later shroud events until it is captured, so a queue that stays deep means <c>ObservationCapturesPerTick</c> is too small.</summary>
+		public int PeakQueueDepth;
+
+		// S20-R4: DEV counters of the capture path. Nothing reads any of them back and nothing is invented for a missed region.
+
+		/// <summary>Regions the shroud handler queued because a cell was in view, whose capture then found no cell in view (a short sighting between
+		/// the event and the drain: visibility lost before capture).</summary>
+		public int LostBeforeCapture;
+
+		/// <summary>The longest wait, in ticks, of a region in the capture queue: the wait of every region captured in the window, or the age of the
+		/// queue head when the budget left a backlog. The first-tick seed queue counts from the first tick.</summary>
+		public int OldestPendingAgeTicks;
+
+		/// <summary>Shroud events that found their region already waiting in the queue (merged into that region's one pending capture).</summary>
+		public int Coalesced;
+
+		/// <summary>Cells recorded by the capture drains of the window (cells that were in view when their region was captured).</summary>
+		public int CellsSampled;
+
+		/// <summary>Ticks whose capture budget (<c>ObservationCapturesPerTick</c>) ended with regions still waiting.</summary>
+		public int BudgetYields;
+	}
+
+	public class ResourceMapBotModule : IBotTick, IGameSaveTraitData, INotifyActorDisposing, IWorldLoaded
 	{
 		readonly World world;
 		readonly Player player;
@@ -192,6 +310,32 @@ namespace OpenRA.Mods.Common.Traits
 		RegionKnowledge knowledge;
 		int generation;
 
+		// E-RMAP-C. What this player has OBSERVED of the resources (C-1) and the bounded path that records sightings between two refreshes
+		// of a region (C-2). All of it is allocated once, when the grid is built.
+		RegionObservationMemory memory;
+		RegionFlagQueue captureQueue;
+
+		// Per region: queued by the shroud handler (a cell in view) and not captured yet; the one bit that tells a missed sighting from the first-tick seed queue.
+		bool[] queuedInView;
+
+		// Per region: the tick it was queued (S20-R4: how long a region waited). Allocated and cleared with the queue.
+		int[] queuedTick;
+		CellReader cellReader;
+		int gridOriginU;
+		int gridOriginV;
+		bool subscribed;
+		bool failedClosed;
+		bool failedClosedLogged;
+
+		// A loaded game hands its saved bits over before the grid exists; they are applied when the memory is built.
+		int savedWidth;
+		int savedHeight;
+		byte[] savedObserved;
+		byte[] savedResource;
+
+		ObservationStats stats;
+		ObservationStats lastStats;
+
 		public ResourceMapBotModule(Actor self, ResourceMapBotModuleInfo info)
 		{
 			world = self.World;
@@ -203,6 +347,31 @@ namespace OpenRA.Mods.Common.Traits
 			// FindTilesInAnnulus returns cells in a rough circle shape, and resourceMapIndices are divided in square,
 			// so we need a larger range to cover cells in the indice approximately, but avoid takes too much other indices' cells.
 			indiceResourceScanRadius = info.ResourceMapStrideRadius * 12 / 10; // ≈ * (sqrt(2) + 1) / 2
+		}
+
+		// C5 (Orchestrator ruling, R1 by Fable, load-time by the PERF rule): a bot's new game that starts on the lobby's "explored map" option writes the
+		// live content of every cell to the memory once, here, while the game loads (static work belongs before the game shows as ready, not in a
+		// tick). World.LoadComplete runs the world actor's IWorldLoaded first (the resource layer fills its content there) and the players' after, so
+		// the layer is populated; the option is set in the shroud's Created, before any of it. No shroud state is read (the shroud resolves its own cells
+		// only on throttled ticks). Without the option nothing is seeded: what the start vision shows goes through the normal capture. A human's module,
+		// a loaded game (it keeps its saved bits) and a module without a resource layer never seed.
+		void IWorldLoaded.WorldLoaded(World w, WorldRenderer wr)
+		{
+			if (!player.IsBot || w.IsLoadingGameSave || !player.Shroud.ExploreMapEnabled)
+				return;
+
+			resourceLayer = w.WorldActor.TraitOrDefault<IResourceLayer>();
+			if (resourceLayer == null)
+				return;
+
+			EnsureMemory();
+			SeedFromExploredOption();
+		}
+
+		// The one place the observation memory is allocated (at load for a seeded game, else when the grid is built).
+		void EnsureMemory()
+		{
+			memory ??= new RegionObservationMemory(world.Map.Bounds.Width, world.Map.Bounds.Height);
 		}
 
 		void IBotTick.BotTick(IBot bot)
@@ -238,16 +407,38 @@ namespace OpenRA.Mods.Common.Traits
 					// A new grid is a new generation: readers that cached something derived from the grid shape re-read it.
 					generation++;
 
-					var refreshed = false;
-					for (var i = 0; i < resourceMapIndices.Length; i++)
-						refreshed |= UpdateResourceMap(i);
+					// What the player has observed starts as all-unknown (or as the saved bits of a loaded game), is allocated here once,
+					// and is kept current from now on by the shroud and resource events below.
+					gridOriginU = xoffset;
+					gridOriginV = yoffset;
+					EnsureMemory();
+					captureQueue = new RegionFlagQueue(resourceMapIndices.Length);
+					queuedInView = new bool[resourceMapIndices.Length];
+					queuedTick = new int[resourceMapIndices.Length];
+					ApplySavedObservation();
+					SubscribeObservation();
 
-					if (refreshed)
-						RefreshKnowledge(world.WorldTick);
+					// The capture queue holds every region once, drained a few per tick (ObservationCapturesPerTick): the seed costs no spike.
+					for (var i = 0; i < resourceMapIndices.Length; i++)
+					{
+						captureQueue.TryEnqueue(i);
+						queuedTick[i] = world.WorldTick;
+					}
+
+					// The one full refresh of the first tick, as before. A bot's new game on the lobby's explored-map option was seeded at load
+					// (IWorldLoaded above), so this refresh already counts its remembered content.
+					RefreshAllRegions();
 				}
 
 				firstTick = false;
 			}
+
+			// The window of the observation counters is one bot tick: what the handler and the captures did since the last one.
+			lastStats = stats;
+			stats = default;
+			stats.PeakQueueDepth = captureQueue?.Count ?? 0;
+
+			CaptureTick();
 
 			if (--updateResourceMapInterval <= 0)
 			{
@@ -263,9 +454,49 @@ namespace OpenRA.Mods.Common.Traits
 					updateResourceMapIndex = cursor.Cursor;
 
 					if (UpdateResourceMap(index))
-						RefreshKnowledge(world.WorldTick);
+						UpdateKnowledge(world.WorldTick);
 				}
 			}
+		}
+
+		/// <summary>The counters of the last completed window (see <see cref="ObservationStats"/>).</summary>
+		public ObservationStats LastObservationStats => lastStats;
+
+		// Once per refresh interval and after the first full pass, never per tick: which regions are in view right now, then the classes.
+		void UpdateKnowledge(int now)
+		{
+			failedClosed = player.Shroud.FogEnabled && player.FrozenActorLayer == null;
+			if (failedClosed && !failedClosedLogged)
+			{
+				failedClosedLogged = true;
+				Log.Write("debug", $"AI ({player.ClientIndex}): ResourceMap: fog is on and the player has no FrozenActorLayer, so remembered structures cannot be recorded; every region reads NotReady.");
+			}
+
+			SampleVisibility(now);
+			RefreshKnowledge(now);
+		}
+
+		// One refresh of every region (the first pass of a game): a one-time cost inside the first ticks, never repeated.
+		void RefreshAllRegions()
+		{
+			var refreshed = false;
+			for (var i = 0; i < resourceMapIndices.Length; i++)
+				refreshed |= UpdateResourceMap(i);
+
+			if (refreshed)
+				UpdateKnowledge(world.WorldTick);
+		}
+
+		// The lobby's "explored map" option marks every cell explored, so every cell gets the resource content it has now written to the memory,
+		// once ("seen at the start"). Fogged cells then keep that value until they are seen again. The caller checks the option; no shroud state is
+		// read here. One pass at load; no per-tick scan.
+		void SeedFromExploredOption()
+		{
+			if (resourceLayer == null || memory == null)
+				return;
+
+			var reader = Reader;
+			memory.Seed((x, y) => true, (x, y) => reader.IsValuable(x, y));
 		}
 
 		ResourceRefreshCursor RefreshCursor()
@@ -283,18 +514,48 @@ namespace OpenRA.Mods.Common.Traits
 				return false;
 
 			var indice = resourceMapIndices[index];
+			var map = world.Map;
+			var bounds = map.Bounds;
 			var sumCellsX = 0;
 			var sumCellsY = 0;
+			var scanCells = 0;
+			var observedCells = 0;
+			var visibleCells = 0;
+			var rememberedResourceCells = 0;
+			var resTiles = new List<CPos>();
+			var reader = Reader;
 
-			var resTiles = world.Map.FindTilesInAnnulus(indice.IndiceCenter, 0, indiceResourceScanRadius).Where(c =>
+			// C-1: a cell in view is read live and remembered; a fogged cell uses what was remembered of it; a cell that was never in view is
+			// UNKNOWN and counts as nothing (it is not "empty"). With fog or shroud off every cell is in view, so this is today's live read.
+			foreach (var c in map.FindTilesInAnnulus(indice.IndiceCenter, 0, indiceResourceScanRadius))
 			{
-				if (!Info.ValuableResourceTypes.Contains(resourceLayer.GetResource(c).Type))
-					return false;
+				scanCells++;
+				var uv = c.ToMPos(map);
+				var x = uv.U - bounds.X;
+				var y = uv.V - bounds.Y;
 
-				sumCellsX += c.X;
-				sumCellsY += c.Y;
-				return true;
-			}).ToList();
+				// S20-R3: the one ingest path (fog predicate first; a live read only for a seen cell), the same three methods at every site.
+				var fog = Fog(uv);
+				var read = ObservationIngest.ReadCell(memory, reader, x, y, fog.Visible, fog.Explored, out var valuable);
+				if (read == CellRead.Live)
+				{
+					observedCells++;
+					visibleCells++;
+				}
+				else if (read == CellRead.Remembered)
+				{
+					observedCells++;
+					if (valuable)
+						rememberedResourceCells++;
+				}
+
+				if (valuable)
+				{
+					sumCellsX += c.X;
+					sumCellsY += c.Y;
+					resTiles.Add(c);
+				}
+			}
 
 			var resTilesCount = resTiles.Count;
 			var bestCell = CPos.Zero;
@@ -318,25 +579,67 @@ namespace OpenRA.Mods.Common.Traits
 			// the rest of the refresh below. Nothing is accumulated on the indice itself, so a region the roster has
 			// left reads lower and a roster counted again reads the same.
 			var census = new ResourceIndiceCensus();
+			var creators = new List<CPos>();
+			var origin = map.CenterOfCell(indice.IndiceCenter);
+			var radius = WDist.FromCells(indiceResourceScanRadius);
 
-			var resourceCreatorLocs = world.FindActorsInCircle(world.Map.CenterOfCell(indice.IndiceCenter), WDist.FromCells(indiceResourceScanRadius))
-				.Where(a =>
+			// RM2 (D-C1). The player's census has two parts and no third: (a) actors it can see right now, and (b) structures it remembers
+			// (its own FrozenActorLayer). Nothing is read from an actor the player cannot see, and nothing asks who is rendering.
+			// Named limit: a UNIT is never remembered (only structures have frozen copies), so a fogged region reads zero enemy units even if an
+			// army stands there. The answer to "is zero real?" is the region's Knowledge, not the count.
+			foreach (var a in world.FindActorsInCircle(origin, radius))
+			{
+				// The player always knows its own actors; anything else must be in view (own vision, shared vision or a detected cloak).
+				var isOwn = a.Owner == player;
+				if (!isOwn && !a.CanBeViewedByPlayer(player))
+					continue;
+
+				var relationship = a.Owner.RelationshipWith(player);
+				census.CountLive(relationship, true, Info.EnemyBaseBuildingTypes.Contains(a.Info.Name),
+					isOwn && Info.RefineryTypes.Contains(a.Info.Name),
+					isOwn && Info.HarvesterTypes.Contains(a.Info.Name));
+
+				if (Info.ResourceCreatorTypes.Contains(a.Info.Name))
+					creators.Add(a.Location);
+			}
+
+			var frozenActors = player.FrozenActorLayer;
+			if (frozenActors != null)
+			{
+				// E3: the same origin and radius as the live pass (FrozenActorsInCircle and FindActorsInCircle use the same distance test).
+				foreach (var fa in frozenActors.FrozenActorsInCircle(world, origin, radius))
 				{
-					var relationship = a.Owner.RelationshipWith(player);
-					if (relationship == PlayerRelationship.Enemy || relationship == PlayerRelationship.Ally)
-					{
-						var isOwn = a.Owner == player;
-						census.Count(relationship, Info.EnemyBaseBuildingTypes.Contains(a.Info.Name),
-							isOwn && Info.RefineryTypes.Contains(a.Info.Name),
-							isOwn && Info.HarvesterTypes.Contains(a.Info.Name));
-					}
+					// E1: the backing actor is read only to skip a duplicate (counted live above), through the player's own visibility.
+					var backing = fa.Actor;
+					var backingViewable = backing != null && backing.CanBeViewedByPlayer(player);
 
-					return Info.ResourceCreatorTypes.Contains(a.Info.Name);
-				}).Select(a => a.Location).ToArray();
+					// E2: the remembered owner decides; an allied or own frozen copy counts nowhere.
+					census.CountRemembered(fa.Owner.RelationshipWith(player), Info.EnemyBaseBuildingTypes.Contains(fa.Info.Name), backing != null, backingViewable);
 
+					if (!backingViewable && Info.ResourceCreatorTypes.Contains(fa.Info.Name))
+						creators.Add(map.CellContaining(fa.CenterPosition));
+				}
+			}
+
+			var resourceCreatorLocs = creators.ToArray();
+			PublishCoverage(indice, scanCells, observedCells, visibleCells, rememberedResourceCells, world.WorldTick);
 			Publish(indice, resTilesCount, bestCell, resourceCreatorLocs, census);
 			indice.LastRefreshTick = world.WorldTick;
 			return true;
+		}
+
+		/// <summary>
+		/// Writes the coverage of one refresh (C-1): how many of the scanned cells were observed (never merely explored), how many are in view
+		/// now, and how many resource cells come from memory. The region counts as seen now when any scanned cell is in view.
+		/// </summary>
+		public static void PublishCoverage(ResourceIndice indice, int scanCells, int observedCells, int visibleCells, int rememberedResourceCells, int now)
+		{
+			indice.ScanCellCount = scanCells;
+			indice.ObservedCellCount = observedCells;
+			indice.VisibleCellCount = visibleCells;
+			indice.RememberedResourceCells = rememberedResourceCells;
+			if (visibleCells > 0)
+				indice.LastVisibleTick = now;
 		}
 
 		/// <summary>
@@ -366,7 +669,19 @@ namespace OpenRA.Mods.Common.Traits
 			var weakest = RegionKnowledge.Ready;
 			foreach (var indice in resourceMapIndices)
 			{
-				indice.Knowledge = Classify(indice.LastRefreshTick, now, cycleTicks, Info.RegionStaleCycles);
+				// Age says how old the census is. Once the observation memory exists, coverage says how much of the region was ever seen and how
+				// recently; the region reads as the weaker of the two. Fog on without a FrozenActorLayer: nothing can be Ready.
+				var known = Classify(indice.LastRefreshTick, now, cycleTicks, Info.RegionStaleCycles);
+				if (memory != null)
+				{
+					var sinceVisible = indice.LastVisibleTick < 0 ? int.MaxValue : Math.Max(0, now - indice.LastVisibleTick);
+					known = ResourceRegionMath.Weaker(known, failedClosed
+						? RegionKnowledge.NotReady
+						: ResourceRegionMath.ClassifyCoverage(indice.ObservedCellCount, indice.ScanCellCount,
+							Info.RegionReadyObservedPercent, sinceVisible, Info.RegionVisibleFreshTicks));
+				}
+
+				indice.Knowledge = known;
 				if (indice.Knowledge < weakest)
 					weakest = indice.Knowledge;
 			}
@@ -376,6 +691,258 @@ namespace OpenRA.Mods.Common.Traits
 				knowledge = weakest;
 				generation++;
 			}
+		}
+
+		// ---- E-RMAP-C: recording sightings between two refreshes, bounded (C-2) ------------------------------------------
+
+		void SubscribeObservation()
+		{
+			if (subscribed)
+				return;
+
+			subscribed = true;
+			player.Shroud.OnShroudChanged += OnShroudChanged;
+			resourceLayer.CellChanged += OnResourceCellChanged;
+		}
+
+		void INotifyActorDisposing.Disposing(Actor self)
+		{
+			if (!subscribed)
+				return;
+
+			subscribed = false;
+			player.Shroud.OnShroudChanged -= OnShroudChanged;
+			resourceLayer.CellChanged -= OnResourceCellChanged;
+		}
+
+		// R3 (S19): with the lobby's fog OFF the shroud reports every cell visible, explored or not, so "in view" is visible AND explored: a cell the
+		// player has never explored is never read, whatever the fog option says. With fog on a visible cell is always explored, so nothing changes.
+		(bool Visible, bool Explored) Fog(MPos uv) => (player.Shroud.IsVisible(uv), player.Shroud.IsExplored(uv));
+
+		bool InView(MPos uv)
+		{
+			var fog = Fog(uv);
+			return ResourceRegionMath.IsSeen(fog.Visible, fog.Explored);
+		}
+
+		bool InView(PPos puv) => ResourceRegionMath.IsSeen(player.Shroud.IsVisible(puv), player.Shroud.IsExplored(puv));
+
+		CellReader Reader => cellReader ??= new CellReader(resourceLayer, world.Map, Info);
+
+		// The one place the module asks the resource layer what a cell holds. Only ObservationIngest (and the one-time explored-map seed) call it.
+		sealed class CellReader : IValuableCellReader
+		{
+			readonly IResourceLayer layer;
+			readonly Map map;
+			readonly ResourceMapBotModuleInfo info;
+
+			public CellReader(IResourceLayer layer, Map map, ResourceMapBotModuleInfo info)
+			{
+				this.layer = layer;
+				this.map = map;
+				this.info = info;
+			}
+
+			public bool IsValuable(int x, int y)
+			{
+				var bounds = map.Bounds;
+				return info.ValuableResourceTypes.Contains(layer.GetResource(new MPos(x + bounds.X, y + bounds.Y).ToCPos(map)).Type);
+			}
+		}
+
+		// Fires ONCE PER CHANGED CELL (a big reveal is hundreds of calls in one tick), so the body is O(1): the region flag is tested first,
+		// and only a region that is not queued yet pays for the visibility read and the enqueue. No allocation, no actor or layer read.
+		void OnShroudChanged(PPos puv)
+		{
+			var timing = Info.ObservationTiming ? Stopwatch.GetTimestamp() : 0;
+			stats.HandlerCalls++;
+
+			var region = ResourceRegionMath.RegionIndexOf(puv.U, puv.V, gridOriginU, gridOriginV, indiceSideLength,
+				resourceMapIndicesColumnCount, resourceMapIndicesRowCount);
+			if (region >= 0 && captureQueue.IsFlagged(region))
+				stats.Coalesced++;
+			else if (region >= 0 && InView(puv))
+			{
+				captureQueue.TryEnqueue(region);
+				queuedInView[region] = true;
+				queuedTick[region] = world.WorldTick;
+				if (captureQueue.Count > stats.PeakQueueDepth)
+					stats.PeakQueueDepth = captureQueue.Count;
+			}
+
+			if (timing != 0)
+				stats.HandlerTimestampTicks += Stopwatch.GetTimestamp() - timing;
+		}
+
+		// A resource that changes IN VIEW updates the memory of that one cell at once and moves its region to the front of the refresh order.
+		// A change nobody can see neither teaches the bot nor reorders its refreshes.
+		void OnResourceCellChanged(CPos cell, string resourceType)
+		{
+			var map = world.Map;
+			var uv = cell.ToMPos(map);
+			var region = ResourceRegionMath.RegionIndexOf(uv.U, uv.V, gridOriginU, gridOriginV, indiceSideLength,
+				resourceMapIndicesColumnCount, resourceMapIndicesRowCount);
+			if (region < 0)
+				return;
+
+			var fog = Fog(uv);
+			if (!ObservationIngest.ObserveChange(memory, uv.U - map.Bounds.X, uv.V - map.Bounds.Y, fog.Visible, fog.Explored,
+				Info.ValuableResourceTypes.Contains(resourceType)))
+				return;
+
+			RefreshCursor().MarkDirty(region);
+		}
+
+		// At most ObservationCapturesPerTick regions per tick, so a first sight of the whole map is spread over regions-many ticks, not one spike.
+		void CaptureTick()
+		{
+			if (captureQueue == null || captureQueue.Count == 0)
+				return;
+
+			var timing = Info.ObservationTiming ? Stopwatch.GetTimestamp() : 0;
+			var now = world.WorldTick;
+			for (var n = 0; n < Info.ObservationCapturesPerTick && captureQueue.TryDequeue(out var region); n++)
+			{
+				var waited = now - queuedTick[region];
+				if (waited > stats.OldestPendingAgeTicks)
+					stats.OldestPendingAgeTicks = waited;
+
+				CaptureRegion(region);
+				stats.CapturedRegions++;
+			}
+
+			// The budget ended with a backlog: one yield. The region that has waited longest is the head of the queue.
+			if (captureQueue.Count > 0)
+			{
+				stats.BudgetYields++;
+				if (captureQueue.TryPeek(out var head) && now - queuedTick[head] > stats.OldestPendingAgeTicks)
+					stats.OldestPendingAgeTicks = now - queuedTick[head];
+			}
+
+			if (timing != 0)
+				stats.CaptureTimestampTicks += Stopwatch.GetTimestamp() - timing;
+		}
+
+		// Records every cell of the region's square that is visible now. Cells outside the map bounds are skipped.
+		void CaptureRegion(int index)
+		{
+			if (resourceLayer == null || memory == null || resourceMapIndices == null || index < 0 || index >= resourceMapIndices.Length)
+				return;
+
+			var bounds = world.Map.Bounds;
+			var u0 = gridOriginU + index % resourceMapIndicesColumnCount * indiceSideLength;
+			var v0 = gridOriginV + index / resourceMapIndicesColumnCount * indiceSideLength;
+			var reader = Reader;
+			var sampled = 0;
+			var anyVisible = false;
+			for (var v = v0; v < v0 + indiceSideLength; v++)
+			{
+				for (var u = u0; u < u0 + indiceSideLength; u++)
+				{
+					if (!memory.Contains(u - bounds.X, v - bounds.Y))
+						continue;
+
+					var fog = Fog(new MPos(u, v));
+					if (!ObservationIngest.ObserveSeen(memory, reader, u - bounds.X, v - bounds.Y, fog.Visible, fog.Explored))
+						continue;
+
+					anyVisible = true;
+					sampled++;
+				}
+			}
+
+			stats.CellsSampled += sampled;
+			var queuedWhileInView = queuedInView[index];
+			queuedInView[index] = false;
+
+			if (anyVisible)
+				resourceMapIndices[index].LastVisibleTick = world.WorldTick;
+			else if (queuedWhileInView)
+				stats.LostBeforeCapture++;
+		}
+
+		// Which regions are in view right now, from nine fixed sample cells per region (once per refresh interval, not per tick). This keeps a
+		// region that is watched continuously from reading as "not seen lately" between two refreshes of it.
+		void SampleVisibility(int now)
+		{
+			if (memory == null)
+				return;
+
+			var bounds = world.Map.Bounds;
+			for (var i = 0; i < resourceMapIndices.Length; i++)
+			{
+				var u0 = gridOriginU + i % resourceMapIndicesColumnCount * indiceSideLength;
+				var v0 = gridOriginV + i / resourceMapIndicesColumnCount * indiceSideLength;
+				for (var k = 0; k < 9; k++)
+				{
+					var u = u0 + indiceSideLength * (2 * (k % 3) + 1) / 6;
+					var v = v0 + indiceSideLength * (2 * (k / 3) + 1) / 6;
+					if (!memory.Contains(u - bounds.X, v - bounds.Y) || !InView(new MPos(u, v)))
+						continue;
+
+					resourceMapIndices[i].LastVisibleTick = now;
+					break;
+				}
+			}
+		}
+
+		// ---- the game save (N2): the two bit arrays are saved, so a loaded game does not start all-unknown ---------------------
+
+		List<MiniYamlNode> IGameSaveTraitData.IssueTraitData(Actor self)
+		{
+			if (memory == null)
+				return null;
+
+			var (observedBytes, resourceBytes) = memory.ToBytes();
+			return
+			[
+				new MiniYamlNode("Width", FieldSaver.FormatValue(memory.Width)),
+				new MiniYamlNode("Height", FieldSaver.FormatValue(memory.Height)),
+				new MiniYamlNode("Observed", Convert.ToBase64String(observedBytes)),
+				new MiniYamlNode("HadResource", Convert.ToBase64String(resourceBytes)),
+			];
+		}
+
+		void IGameSaveTraitData.ResolveTraitData(Actor self, MiniYaml data)
+		{
+			if (self.World.IsReplay)
+				return;
+
+			var width = data.NodeWithKeyOrDefault("Width");
+			var height = data.NodeWithKeyOrDefault("Height");
+			var observed = data.NodeWithKeyOrDefault("Observed");
+			var resource = data.NodeWithKeyOrDefault("HadResource");
+			if (width == null || height == null || observed == null || resource == null)
+				return;
+
+			try
+			{
+				savedWidth = FieldLoader.GetValue<int>("Width", width.Value.Value);
+				savedHeight = FieldLoader.GetValue<int>("Height", height.Value.Value);
+				savedObserved = Convert.FromBase64String(observed.Value.Value);
+				savedResource = Convert.FromBase64String(resource.Value.Value);
+			}
+			catch (Exception e) when (e is FormatException || e is YamlException)
+			{
+				// A damaged save loads as all-unknown, which is the safe answer.
+				savedObserved = null;
+				savedResource = null;
+			}
+
+			// The game may already be running (the grid built): apply at once; otherwise the first tick applies it.
+			ApplySavedObservation();
+		}
+
+		/// <summary>True when saved bits were applied. The saved bytes are dropped either way.</summary>
+		bool ApplySavedObservation()
+		{
+			if (memory == null || savedObserved == null)
+				return false;
+
+			var loaded = memory.TryLoad(savedWidth, savedHeight, savedObserved, savedResource);
+			savedObserved = null;
+			savedResource = null;
+			return loaded;
 		}
 
 		/// <summary>Writes every field of one refresh into the indice in one block (RM1): the six census counts are assigned, never added to.</summary>
@@ -391,6 +958,8 @@ namespace OpenRA.Mods.Common.Traits
 			indice.EnemyBaseCount = census.EnemyBaseCount;
 			indice.FriendlyBaseCount = census.FriendlyBaseCount;
 			indice.FriendlyUnitCount = census.FriendlyUnitCount;
+			indice.RememberedEnemyUnitCount = census.RememberedEnemyUnitCount;
+			indice.RememberedEnemyBaseCount = census.RememberedEnemyBaseCount;
 		}
 
 		public int GetIndicesLength()
@@ -515,11 +1084,43 @@ namespace OpenRA.Mods.Common.Traits
 			for (var n = 0; n < indiceCount; n++)
 			{
 				var indice = resourceMapIndices[neighbours[n]];
-				nearbyEnemyBase += indice.EnemyBaseCount - indice.FriendlyBaseCount;
-				nearbyEnemyUnit += indice.EnemyUnitCount - indice.FriendlyUnitCount;
+
+				// RM8: each neighbour is clamped at zero BEFORE the sum. An allied army next door must not cancel an enemy base that is
+				// really there (the old sum let a friendly surplus in one region hide an enemy in another).
+				nearbyEnemyBase += Math.Max(indice.EnemyBaseCount - indice.FriendlyBaseCount, 0);
+				nearbyEnemyUnit += Math.Max(indice.EnemyUnitCount - indice.FriendlyUnitCount, 0);
 			}
 
-			threat = (indiceCount, Math.Max(nearbyEnemyUnit, 0), Math.Max(nearbyEnemyBase, 0));
+			threat = (indiceCount, nearbyEnemyUnit, nearbyEnemyBase);
+			return true;
+		}
+
+		/// <summary>
+		/// How much region <paramref name="index"/> may be trusted (see <see cref="RegionKnowledge"/>). NotReady for an index outside the grid
+		/// or while there is no grid, so a caller that forgets the check still reads "unknown", never "safe".
+		/// </summary>
+		public RegionKnowledge GetKnowledge(int index)
+		{
+			return GetIndice(index)?.Knowledge ?? RegionKnowledge.NotReady;
+		}
+
+		/// <summary>
+		/// How many of the (up to eight) neighbours of region <paramref name="index"/> are NotReady. Their counts are 0 because nothing was
+		/// seen there, not because nothing is there. False when the map is not ready or the index is outside the grid.
+		/// </summary>
+		public bool TryGetNearbyKnowledge(int index, out int unknownNeighbours)
+		{
+			unknownNeighbours = 0;
+			if (!IsReady || index < 0 || index >= resourceMapIndices.Length
+				|| resourceMapIndicesColumnCount * resourceMapIndicesRowCount != resourceMapIndices.Length)
+				return false;
+
+			Span<int> neighbours = stackalloc int[8];
+			var count = GetNeighbourIndices(index, resourceMapIndicesColumnCount, resourceMapIndicesRowCount, neighbours);
+			for (var n = 0; n < count; n++)
+				if (resourceMapIndices[neighbours[n]].Knowledge == RegionKnowledge.NotReady)
+					unknownNeighbours++;
+
 			return true;
 		}
 

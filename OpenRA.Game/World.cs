@@ -454,14 +454,31 @@ namespace OpenRA
 
 				ApplyToActorsWithTraitTimed<ITick>((actor, trait) => trait.Tick(actor), "Trait");
 
+#if CAMEO_DEV_LOGGING
+				effects.DoTimed(e =>
+				{
+					var clock = SimAgg.CallbackClock.Begin(WorldTick, null, e);
+					e.Tick(this);
+					if (clock.Family != null)
+						clock.Finish(SimAgg.CallbackClock.Sample(clock.Family, clock.Tick));
+				}, "Effect");
+#else
 				effects.DoTimed(e => e.Tick(this), "Effect");
+#endif
 			}
 
 			while (frameEndActions.Count != 0)
 			{
 				var action = frameEndActions.Dequeue();
 				var frameEndStart = SimAgg.Begin();
+#if CAMEO_DEV_LOGGING
+				var callback = SimAgg.CallbackClock.Begin(WorldTick, action, null);
+#endif
 				action(this);
+#if CAMEO_DEV_LOGGING
+				if (callback.Family != null)
+					callback.Finish(SimAgg.CallbackClock.Sample(callback.Family, callback.Tick));
+#endif
 				SimAgg.End(frameEndStart, SimPass.FrameEnd, frameEndStart == 0 ? null : SimAgg.OwnerOf(action));
 			}
 

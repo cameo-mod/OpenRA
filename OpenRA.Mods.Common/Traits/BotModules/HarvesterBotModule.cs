@@ -207,6 +207,11 @@ namespace OpenRA.Mods.Common.Traits
 			{
 				var baseIndice = resourceMapModule.GetIndice(i);
 
+				// Nothing was ever seen of this region, so its zero counts are not "no harvesters" or "no threat", and no resource cell is
+				// known there to send a harvester to. It is left out; it is not read as empty or as safe.
+				if (baseIndice.Knowledge == RegionKnowledge.NotReady)
+					continue;
+
 				// Initial attraction is indiceSideLengthSquare >> 5
 				var attraction = indiceSideLengthSquare >> 5;
 
@@ -255,8 +260,8 @@ namespace OpenRA.Mods.Common.Traits
 			var harvesters = world.FindActorsInCircle(world.Map.CenterOfCell(worstEffectIndice.Value), WDist.FromCells(searchRadius))
 				.Where(a => a.Owner == player && resourceMapModule.Info.HarvesterTypes.Contains(a.Info.Name)).ToList();
 
-			var pathDistanceSquareFactor = resourceMapModule.GetIndiceRowCount() * resourceMapModule.GetIndiceRowCount()
-					+ resourceMapModule.GetIndiceColumnCount() * resourceMapModule.GetIndiceColumnCount();
+			// Never 0: the factor is at least 1 even before the region grid exists.
+			var pathDistanceSquareFactor = resourceMapModule.RegionDistanceSquareFactor;
 
 			harvestersCanAssign = Math.Min(harvestersCanAssign, harvesters.Count - 1);
 			if (harvestersCanAssign > 0)

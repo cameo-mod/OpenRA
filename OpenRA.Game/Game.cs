@@ -209,6 +209,9 @@ namespace OpenRA
 			Cursor.SetCursor(null);
 			BeforeGameStart();
 
+			#if CAMEO_DEV_LOGGING
+			LoadStageSampler.MarkNextWorld(type);
+#endif
 			using (new PerfTimer("NewWorld"))
 			{
 				using (new PerfTimer("NewWorld.PrepareMap"))
@@ -360,6 +363,9 @@ namespace OpenRA
 
 		static void Initialize(Arguments args)
 		{
+#if CAMEO_DEV_LOGGING
+			LoadStageSampler.MarkStartupOwner();
+#endif
 			var engineDirArg = args.GetValue("Engine.EngineDir", null);
 			if (!string.IsNullOrEmpty(engineDirArg))
 				Platform.OverrideEngineDir(engineDirArg);
@@ -905,7 +911,13 @@ namespace OpenRA
 						var maxRenderInterval = Math.Max(1000 / MinReplayFps, renderInterval);
 						forcedNextRender = now + maxRenderInterval;
 
+#if CAMEO_DEV_LOGGING
+						var passStartBytes = SimAgg.StartPassBytes();
+#endif
 						RenderTick();
+#if CAMEO_DEV_LOGGING
+						SimAgg.EndPassBytes(passStartBytes, SimPass.Render);
+#endif
 						renderBeforeNextTick = false;
 					}
 

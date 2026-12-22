@@ -70,8 +70,40 @@ namespace OpenRA.Mods.Common.Traits
 					^ !ownedPrereqs.ContainsKey(p.Replace("!", "").Replace("~", ""))));
 		}
 
+#if CAMEO_DEV_LOGGING
+		[System.ThreadStatic] static long scans;
+		[System.ThreadStatic] static long scanBytes;
+		[System.ThreadStatic] static int scanDepth;
+
+		public static (long Count, long Bytes) ScanTotals => (scans, scanBytes);
+
+		readonly struct ScanScope : System.IDisposable
+		{
+			readonly long start;
+
+			public ScanScope(bool active)
+			{
+				start = active ? System.GC.GetAllocatedBytesForCurrentThread() : -1;
+				if (active)
+				{
+					scans++;
+					scanDepth++;
+				}
+			}
+
+			public void Dispose()
+			{
+				if (start >= 0 && --scanDepth == 0)
+					scanBytes += System.GC.GetAllocatedBytesForCurrentThread() - start;
+			}
+		}
+#endif
+
 		static Dictionary<string, int> GatherOwnedPrerequisites(Player player)
 		{
+#if CAMEO_DEV_LOGGING
+			using var scan = new ScanScope(player != null);
+#endif
 			var ret = new Dictionary<string, int>();
 			if (player == null)
 				return ret;

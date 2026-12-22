@@ -242,35 +242,48 @@ namespace OpenRA.Mods.Common.Traits
 			var scanStart = world.Map.Clamp(topLeft - new CVec(adjacent, adjacent));
 			var scanEnd = world.Map.Clamp(topLeft + buildingMaxBounds + new CVec(adjacent, adjacent));
 
-			var nearnessCandidates = new List<CPos>();
 			var bi = world.WorldActor.Trait<BuildingInfluence>();
 			var allyBuildEnabled = mapBuildRadius != null && mapBuildRadius.AllyBuildRadiusEnabled;
 
+			// PERF: ask for any actor first, so that an empty cell allocates nothing.
+			// Building bibs and pathable footprint cells are not included in the ActorMap
+			// TODO: Allow ActorMap to track these and finally remove the BuildingInfluence layer completely
+			return AnyGivingCellInReach(scanStart, scanEnd, Tiles(topLeft), adjacent, requiresBuildableArea.IsCircular, c =>
+				(world.ActorMap.AnyActorsAt(c)
+					&& AnyGivesBuildableArea(world.ActorMap.GetActorsAt(c), producer, p, allyBuildEnabled, requiresBuildableArea))
+				|| (bi.AnyBuildingAt(c)
+					&& AnyGivesBuildableArea(bi.GetBuildingsAt(c), producer, p, allyBuildEnabled, requiresBuildableArea)));
+		}
+
+		/// <summary>
+		/// Whether a cell from scanStart up to, but not including, scanEnd gives buildable area and is within `adjacent` cells of the footprint.
+		/// Stops at the first such cell. The footprint is read once, and only if some cell gives buildable area.
+		/// </summary>
+		public static bool AnyGivingCellInReach(CPos scanStart, CPos scanEnd, IEnumerable<CPos> footprint,
+			int adjacent, bool isCircular, Func<CPos, bool> givesBuildableArea)
+		{
+			List<CPos> tiles = null;
+			var adjacentSq = adjacent * adjacent;
 			for (var y = scanStart.Y; y < scanEnd.Y; y++)
 			{
 				for (var x = scanStart.X; x < scanEnd.X; x++)
 				{
 					var c = new CPos(x, y);
-					if (AnyGivesBuildableArea(world.ActorMap.GetActorsAt(c), producer, p, allyBuildEnabled, requiresBuildableArea))
-					{
-						nearnessCandidates.Add(c);
+					if (!givesBuildableArea(c))
 						continue;
-					}
 
-					// Building bibs and pathable footprint cells are not included in the ActorMap
-					// TODO: Allow ActorMap to track these and finally remove the BuildingInfluence layer completely
-					if (AnyGivesBuildableArea(bi.GetBuildingsAt(c), producer, p, allyBuildEnabled, requiresBuildableArea))
-						nearnessCandidates.Add(c);
+					tiles ??= footprint.ToList();
+					foreach (var t in tiles)
+					{
+						var dx = Math.Abs(c.X - t.X);
+						var dy = Math.Abs(c.Y - t.Y);
+						if (isCircular ? dx * dx + dy * dy <= adjacentSq : dx <= adjacent && dy <= adjacent)
+							return true;
+					}
 				}
 			}
 
-			var buildingTiles = Tiles(topLeft).ToList();
-			var adjacentSq = adjacent * adjacent;
-			return nearnessCandidates
-				.Any(a => buildingTiles
-					.Any(b => requiresBuildableArea.IsCircular
-						? (a.X - b.X) * (a.X - b.X) + (a.Y - b.Y) * (a.Y - b.Y) <= adjacentSq
-						: Math.Abs(a.X - b.X) <= adjacent && Math.Abs(a.Y - b.Y) <= adjacent));
+			return false;
 		}
 
 		public IReadOnlyDictionary<CPos, SubCell> OccupiedCells(ActorInfo info, CPos topLeft, SubCell subCell = SubCell.Any)

@@ -502,13 +502,13 @@ namespace OpenRA.Test
 		{
 			var source = Source(ResourceMapSource);
 			Assert.That(Regex.IsMatch(source, @"Publish\(indice, resTilesCount, bestCell, resourceCreatorLocs, census\);\s*indice\.LastRefreshTick = world\.WorldTick;\s*return true;"), Is.True);
-			Assert.That(Regex.Matches(source, @"RefreshKnowledge\(world\.WorldTick\)").Count, Is.EqualTo(2), "the first-tick pass and the interval refresh");
+			Assert.That(Regex.Matches(source, @"UpdateKnowledge\(world\.WorldTick\)").Count, Is.EqualTo(2), "the first-tick pass and the interval refresh (C: UpdateKnowledge samples visibility, then reclassifies)");
 
 			// Per interval, never per tick: the reclassification sits inside the interval branch, after the refresh.
 			var tick = Block(source, "void IBotTick.BotTick(IBot bot)");
 			var interval = tick.Substring(IndexIn(tick, "if (--updateResourceMapInterval <= 0)"));
 			Assert.That(IndexIn(interval, "RefreshCursor()"), Is.LessThan(IndexIn(interval, "UpdateResourceMap(index)")));
-			Assert.That(IndexIn(interval, "UpdateResourceMap(index)"), Is.LessThan(IndexIn(interval, "RefreshKnowledge(world.WorldTick)")));
+			Assert.That(IndexIn(interval, "UpdateResourceMap(index)"), Is.LessThan(IndexIn(interval, "UpdateKnowledge(world.WorldTick)")));
 		}
 
 		[Test]

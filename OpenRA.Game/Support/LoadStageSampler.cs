@@ -33,7 +33,10 @@ namespace OpenRA.Support
 	public struct LoadStageRow
 	{
 		public long Seq;
+		public long PairSeq;
 		public int LoadIndex;
+		public int BeginLoadIndex;
+		public WorldType? LoadWorldType;
 		public string Stage;
 		public bool Begin;
 		public int Thread;
@@ -57,6 +60,8 @@ namespace OpenRA.Support
 	public struct LoadMapRecord
 	{
 		public long Seq;
+		public int LoadIndex;
+		public WorldType? LoadWorldType;
 		public string Name;
 		public string Uid;
 		public bool Open;
@@ -106,6 +111,8 @@ namespace OpenRA.Support
 		static readonly object Sync = new();
 		static readonly LoadStageRow[] Stages = new LoadStageRow[StageCapacity];
 		static readonly LoadMapRecord[] Maps = new LoadMapRecord[MapCapacity];
+		static readonly bool[] stageTaken = new bool[StageCapacity];
+		static readonly bool[] mapTaken = new bool[MapCapacity];
 		static long stageSeq;
 		static long stageDrainedTo;
 		static long stageDropped;
@@ -113,6 +120,9 @@ namespace OpenRA.Support
 		static long mapDrainedTo;
 		static long mapsDropped;
 		static int loadIndex;
+		static WorldType? pendingWorld, currentWorld;
+		static int startupThread, loaderThread, firstRealIndex, realWorlds;
+		static bool baselineDrained;
 		static long originTicks = -1;
 		static volatile bool capturing;
 		static volatile bool disabled;
@@ -131,6 +141,8 @@ namespace OpenRA.Support
 		[ThreadStatic] static int depth;
 		[ThreadStatic] static long[] beginSelfStack;
 		[ThreadStatic] static long[] beginCumStack;
+		[ThreadStatic] static int[] beginOwnerStack;
+		[ThreadStatic] static long[] beginSeqStack;
 		[ThreadStatic] static bool inHook;
 		[ThreadStatic] static bool inMapLoad;
 		[ThreadStatic] static bool hasOpenMap;
@@ -176,6 +188,10 @@ namespace OpenRA.Support
 				depth++;
 				if (slot < StackCapacity)
 				{
+					beginOwnerStack ??= new int[StackCapacity];
+					beginOwnerStack[slot] = -1;
+					beginSeqStack ??= new long[StackCapacity];
+					beginSeqStack[slot] = -1;
 					beginSelfStack ??= new long[StackCapacity];
 					beginCumStack ??= new long[StackCapacity];
 				}
@@ -206,7 +222,7 @@ namespace OpenRA.Support
 					inHook = true;
 					try
 					{
-						Sample(name, begin, cumAtStart, t0, beginSelf, beginCum);
+						Sample(name, begin, cumAtStart, t0, beginSelf, beginCum, slot);
 					}
 					finally
 					{
@@ -234,12 +250,13 @@ namespace OpenRA.Support
 			}
 		}
 
-		static void Sample(string name, bool begin, long cumAtStart, long t0, long beginSelf, long beginCum)
+		static void Sample(string name, bool begin, long cumAtStart, long t0, long beginSelf, long beginCum, int slot)
 		{
 			FaultForTests?.Invoke();
 
 			var row = new LoadStageRow
 			{
+				PairSeq = -1,
 				Stage = name,
 				Begin = begin,
 				Thread = Environment.CurrentManagedThreadId,
@@ -256,9 +273,26 @@ namespace OpenRA.Support
 			lock (Sync)
 			{
 				if (begin && name == "NewWorld")
+				{
 					loadIndex++;
+					currentWorld = pendingWorld;
+					pendingWorld = null;
+					if (currentWorld == WorldType.Regular && ++realWorlds == 1)
+						firstRealIndex = loadIndex;
+					// Game.StartGame builds the Map just before NewWorld: that pair belongs to the world now starting.
+					for (var s = Math.Max(stageDrainedTo, stageSeq - 2); s < stageSeq; s++)
+					{
+						ref var map = ref Stages[s % StageCapacity];
+						if (map.Stage == "Map" && map.Thread == row.Thread)
+							map.LoadIndex = map.BeginLoadIndex = loadIndex;
+					}
+				}
 
-				row.LoadIndex = loadIndex;
+				row.LoadIndex = AttributionIndex();
+				if (begin && slot < StackCapacity)
+					beginOwnerStack[slot] = row.LoadIndex;
+				row.BeginLoadIndex = begin ? row.LoadIndex : slot < StackCapacity && beginOwnerStack != null ? beginOwnerStack[slot] : -1;
+				row.LoadWorldType = row.LoadIndex > 0 ? currentWorld : null;
 				if (originTicks < 0)
 					originTicks = t0;
 
@@ -271,6 +305,25 @@ namespace OpenRA.Support
 				}
 
 				row.Seq = stageSeq;
+				if (slot < StackCapacity && beginSeqStack != null)
+				{
+					if (begin)
+						beginSeqStack[slot] = stageSeq;
+					else
+					{
+						var pair = beginSeqStack[slot];
+						if (pair >= stageDrainedTo && pair < stageSeq)
+						{
+							ref var first = ref Stages[pair % StageCapacity];
+							if (!stageTaken[pair % StageCapacity] && first.Seq == pair && first.Begin && first.Stage == name && first.Thread == row.Thread)
+							{
+								first.PairSeq = stageSeq;
+								row.PairSeq = pair;
+							}
+						}
+					}
+				}
+				stageTaken[stageSeq % StageCapacity] = false;
 				Stages[stageSeq % StageCapacity] = row;
 				stageSeq++;
 			}
@@ -315,7 +368,9 @@ namespace OpenRA.Support
 					}
 
 					openMapSeq = mapSeq;
-					Maps[mapSeq % MapCapacity] = new LoadMapRecord { Seq = mapSeq, Name = name, Open = true, StartTicks = start };
+					mapTaken[mapSeq % MapCapacity] = false;
+					var index = AttributionIndex();
+					Maps[mapSeq % MapCapacity] = new LoadMapRecord { Seq = mapSeq, Name = name, Open = true, StartTicks = start, LoadIndex = index, LoadWorldType = index > 0 ? currentWorld : null };
 					hasOpenMap = true;
 					mapSeq++;
 				}
@@ -474,6 +529,137 @@ namespace OpenRA.Support
 			}
 		}
 
+		public static void MarkStartupOwner()
+		{
+			lock (Sync)
+				if (startupThread == 0)
+					startupThread = Environment.CurrentManagedThreadId;
+		}
+		// World construction runs on the loader thread. A producer on another thread is shared.
+		public static void MarkNextWorld(WorldType type)
+		{
+			lock (Sync)
+			{
+				pendingWorld = type;
+				loaderThread = Environment.CurrentManagedThreadId;
+			}
+		}
+
+		// Caller holds Sync. -1 is shared, 0 is before the first NewWorld.
+		static int AttributionIndex() => loadIndex == 0 ?
+			(startupThread != 0 && Environment.CurrentManagedThreadId == startupThread ? 0 : -1) :
+			Environment.CurrentManagedThreadId == loaderThread ? loadIndex : -1;
+
+		public static int FirstRealWorldToken(WorldType type)
+		{
+			lock (Sync)
+				return type == WorldType.Regular && currentWorld == type && realWorlds == 1 &&
+					loadIndex == firstRealIndex && Environment.CurrentManagedThreadId == loaderThread ? loadIndex : -1;
+		}
+
+		// Called under Sync. Never export only one edge. The StartGame timer wraps NewWorld,
+		// so a startup begin and index-1 end belong to the world created by that pair.
+		static int PairIndex(LoadStageRow row)
+		{
+			if (row.PairSeq < stageDrainedTo || row.PairSeq >= stageSeq)
+				return -2;
+
+			var other = Stages[row.PairSeq % StageCapacity];
+			if (other.Seq != row.PairSeq || other.PairSeq != row.Seq || other.Begin == row.Begin || other.Thread != row.Thread || other.Stage != row.Stage)
+				return -2;
+
+			if (row.LoadIndex == other.LoadIndex)
+				return row.LoadIndex;
+
+			var first = row.Begin ? row : other;
+			var last = row.Begin ? other : row;
+			return first.Stage == "StartGame" && first.LoadIndex == 0 && last.LoadIndex == 1 ? 1 : -2;
+		}
+
+		// The simulation tick must never wait for the sampler lock. False means UNKNOWN; no row is consumed.
+		public static bool TryDrainBaseline(int token, out List<LoadStageRow> stages, out List<LoadMapRecord> maps, out long selectedBeginTicks, out int selectedCompleted)
+		{
+			stages = null;
+			maps = null;
+			selectedBeginTicks = 0;
+			selectedCompleted = 0;
+			if (!Monitor.TryEnter(Sync))
+				return false;
+
+			try
+			{
+				if (baselineDrained || token <= 0 || token != firstRealIndex || loadIndex != token || realWorlds != 1 ||
+					currentWorld != WorldType.Regular || disabled || capturing || stageDrainedTo != 0 || mapDrainedTo != 0 ||
+					stageDropped != 0 || mapsDropped != 0 || probeStackOverflow)
+					return false;
+
+				for (var i = stageDrainedTo; i < stageSeq; i++)
+					if (!stageTaken[i % StageCapacity] && Stages[i % StageCapacity].LoadIndex < 0)
+						return false;
+
+				for (var i = mapDrainedTo; i < mapSeq; i++)
+				{
+					if (mapTaken[i % MapCapacity])
+						continue;
+
+					var row = Maps[i % MapCapacity];
+					if (row.LoadIndex < 0 || ((row.LoadIndex == 0 || row.LoadIndex == token) && row.Open))
+						return false;
+				}
+
+				// Sum only begin hooks whose begin and end are both in the selected scopes.
+				for (var i = stageDrainedTo; i < stageSeq; i++)
+				{
+					var slot = i % StageCapacity;
+					var row = Stages[slot];
+					var index = PairIndex(row);
+					if (stageTaken[slot] || row.Begin || (index != 0 && index != token) || row.BeginSelfTicks < 0)
+						continue;
+
+					if (row.BeginSelfTicks > long.MaxValue - selectedBeginTicks)
+						return false;
+
+					selectedBeginTicks += row.BeginSelfTicks;
+					selectedCompleted++;
+				}
+
+				stages = new List<LoadStageRow>();
+				maps = new List<LoadMapRecord>();
+				for (var i = stageDrainedTo; i < stageSeq; i++)
+				{
+					var slot = i % StageCapacity;
+					var row = Stages[slot];
+					var index = PairIndex(row);
+					if (!stageTaken[slot] && (index == 0 || index == token))
+					{
+						row.LoadIndex = index;
+						row.BeginLoadIndex = index;
+						row.LoadWorldType = index == token ? currentWorld : null;
+						stages.Add(row);
+						stageTaken[slot] = true;
+					}
+				}
+
+				for (var i = mapDrainedTo; i < mapSeq; i++)
+				{
+					var slot = i % MapCapacity;
+					var row = Maps[slot];
+					if (!mapTaken[slot] && (row.LoadIndex == 0 || row.LoadIndex == token))
+					{
+						maps.Add(row);
+						mapTaken[slot] = true;
+					}
+				}
+
+				while (stageDrainedTo < stageSeq && stageTaken[stageDrainedTo % StageCapacity])
+					stageTaken[stageDrainedTo++ % StageCapacity] = false;
+				while (mapDrainedTo < mapSeq && mapTaken[mapDrainedTo % MapCapacity])
+					mapTaken[mapDrainedTo++ % MapCapacity] = false;
+				baselineDrained = true;
+				return true;
+			}
+			finally { Monitor.Exit(Sync); }
+		}
 		/// <summary>Takes the stage rows stored since the last drain, and the count of rows dropped since then.</summary>
 		public static List<LoadStageRow> DrainStages(out long dropped)
 		{
@@ -481,7 +667,9 @@ namespace OpenRA.Support
 			lock (Sync)
 			{
 				for (var s = stageDrainedTo; s < stageSeq; s++)
-					rows.Add(Stages[s % StageCapacity]);
+					if (!stageTaken[s % StageCapacity])
+						rows.Add(Stages[s % StageCapacity]);
+				Array.Clear(stageTaken);
 
 				stageDrainedTo = stageSeq;
 				dropped = stageDropped;
@@ -499,7 +687,9 @@ namespace OpenRA.Support
 			{
 				while (mapDrainedTo < mapSeq && !Maps[mapDrainedTo % MapCapacity].Open)
 				{
-					rows.Add(Maps[mapDrainedTo % MapCapacity]);
+					if (!mapTaken[mapDrainedTo % MapCapacity])
+						rows.Add(Maps[mapDrainedTo % MapCapacity]);
+					mapTaken[mapDrainedTo % MapCapacity] = false;
 					mapDrainedTo++;
 				}
 
@@ -517,6 +707,8 @@ namespace OpenRA.Support
 			{
 				Array.Clear(Stages);
 				Array.Clear(Maps);
+				Array.Clear(stageTaken);
+				Array.Clear(mapTaken);
 				stageSeq = 0;
 				stageDrainedTo = 0;
 				stageDropped = 0;
@@ -524,6 +716,9 @@ namespace OpenRA.Support
 				mapDrainedTo = 0;
 				mapsDropped = 0;
 				loadIndex = 0;
+				pendingWorld = currentWorld = null;
+				startupThread = loaderThread = firstRealIndex = realWorlds = 0;
+				baselineDrained = false;
 				originTicks = -1;
 				capturing = false;
 				disabled = false;
@@ -541,7 +736,18 @@ namespace OpenRA.Support
 			hasOpenMap = false;
 		}
 
-		static ref LoadMapRecord OpenMapRef() => ref Maps[openMapSeq % MapCapacity];
+		static ref LoadMapRecord OpenMapRef()
+		{
+			ref var row = ref Maps[openMapSeq % MapCapacity];
+			// A record that crosses worlds or is touched on another thread is shared.
+			if (row.LoadIndex != AttributionIndex())
+			{
+				row.LoadIndex = -1;
+				row.LoadWorldType = null;
+			}
+
+			return ref row;
+		}
 
 		// Caller holds Sync.
 		static void CloseOpenMapLocked(bool failed, long now)

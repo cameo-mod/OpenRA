@@ -303,7 +303,13 @@ namespace OpenRA.Network
 		public bool TryTick()
 		{
 			var ordersStart = SimAgg.Begin();
+#if CAMEO_DEV_LOGGING
+			var passStartBytes = SimAgg.StartPassBytes();
+#endif
 			var willTick = TryTickCore();
+#if CAMEO_DEV_LOGGING
+			SimAgg.EndPassBytes(passStartBytes, SimPass.Orders);
+#endif
 			SimAgg.End(ordersStart, SimPass.Orders, this);
 			return willTick;
 		}

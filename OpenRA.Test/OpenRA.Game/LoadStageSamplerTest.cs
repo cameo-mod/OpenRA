@@ -88,6 +88,176 @@ namespace OpenRA.Test
 		}
 
 #if CAMEO_DEV_LOGGING
+		[Test]
+		public void ShellmapThenRegularStartExportsOnlyTheRegularMapPair()
+		{
+			LoadStageSampler.ResetForTests();
+			LoadStageSampler.MarkStartupOwner();
+			LoadStageSampler.OnStage("StartGame", true);
+			LoadStageSampler.OnStage("Map", true);
+			LoadStageSampler.OnStage("Map", false);
+			LoadStageSampler.MarkNextWorld(WorldType.Shellmap);
+			LoadStageSampler.OnStage("NewWorld", true);
+			LoadStageSampler.OnStage("NewWorld", false);
+			LoadStageSampler.OnStage("StartGame", false);
+			LoadStageSampler.OnStage("Map", true);
+			LoadStageSampler.OnStage("Map", false);
+			LoadStageSampler.MarkNextWorld(WorldType.Regular);
+			LoadStageSampler.OnStage("NewWorld", true);
+			LoadStageSampler.OnStage("NewWorld", false);
+			var token = LoadStageSampler.FirstRealWorldToken(WorldType.Regular);
+			Assert.That(LoadStageSampler.TryDrainBaseline(token, out var stages, out _, out _, out _), Is.True);
+			var selected = stages.Where(x => x.Stage == "Map").ToArray();
+			Assert.That(selected.Length, Is.EqualTo(2));
+			Assert.That(selected.Select(x => x.Begin), Is.EqualTo(new[] { true, false }));
+			Assert.That(selected.All(x => x.LoadIndex == token), Is.True);
+			var retained = LoadStageSampler.DrainStages(out _);
+			Assert.That(retained.Count(x => x.Stage == "Map" && x.LoadIndex == 1), Is.EqualTo(2));
+		}
+
+		[Test]
+		public void SelectiveDrainKeepsShellmapRowsAndIncludesProcessAndFirstMatch()
+		{
+			LoadStageSampler.ResetForTests();
+			LoadStageSampler.MarkStartupOwner();
+			LoadStageSampler.OnStage("StartGame", true);
+			LoadStageSampler.OnStage("StartGame", false);
+			LoadStageSampler.MarkNextWorld(WorldType.Shellmap);
+			LoadStageSampler.OnStage("NewWorld", true);
+			LoadStageSampler.OnStage("NewWorld", false);
+			LoadStageSampler.MarkNextWorld(WorldType.Regular);
+			LoadStageSampler.OnStage("NewWorld", true);
+			LoadStageSampler.OnStage("NewWorld", false);
+			var token = LoadStageSampler.FirstRealWorldToken(WorldType.Regular);
+			Assert.That(token, Is.EqualTo(2));
+			Assert.That(LoadStageSampler.TryDrainBaseline(token, out var stages, out var maps, out _, out _), Is.True);
+			Assert.That(stages.Select(x => x.LoadIndex), Is.EqualTo(new[] { 0, 0, 2, 2 }));
+			Assert.That(maps, Is.Empty);
+			var retained = LoadStageSampler.DrainStages(out _);
+			Assert.That(retained.Select(x => x.LoadIndex), Is.EqualTo(new[] { 1, 1 }));
+		}
+
+		[Test]
+		public void SecondRealWorldAndCrossThreadMapWriteFailClosed()
+		{
+			LoadStageSampler.ResetForTests();
+			LoadStageSampler.MarkStartupOwner();
+			LoadStageSampler.MarkNextWorld(WorldType.Regular);
+			LoadStageSampler.OnStage("NewWorld", true);
+			LoadStageSampler.OnStage("NewWorld", false);
+			var token = LoadStageSampler.FirstRealWorldToken(WorldType.Regular);
+			LoadStageSampler.OnStage("LoadMaps", true);
+			var worker = new System.Threading.Thread(() => { LoadStageSampler.MapBegin("ignored"); LoadStageSampler.MapEnd(); });
+			worker.Start();
+			worker.Join();
+			LoadStageSampler.OnStage("LoadMaps", false);
+			Assert.That(LoadStageSampler.TryDrainBaseline(token, out _, out _, out _, out _), Is.False);
+			LoadStageSampler.MarkNextWorld(WorldType.Regular);
+			LoadStageSampler.OnStage("NewWorld", true);
+			LoadStageSampler.OnStage("NewWorld", false);
+			Assert.That(LoadStageSampler.FirstRealWorldToken(WorldType.Regular), Is.EqualTo(-1));
+		}
+		[Test]
+		public void OpenCaptureAndOverflowReturnUnknownWithoutDraining()
+		{
+			LoadStageSampler.ResetForTests();
+			LoadStageSampler.MarkStartupOwner();
+			LoadStageSampler.MarkNextWorld(WorldType.Regular);
+			LoadStageSampler.OnStage("NewWorld", true);
+			LoadStageSampler.OnStage("NewWorld", false);
+			var token = LoadStageSampler.FirstRealWorldToken(WorldType.Regular);
+			LoadStageSampler.OnStage("LoadMaps", true);
+			LoadStageSampler.MapBegin("not-output");
+			Assert.That(LoadStageSampler.TryDrainBaseline(token, out _, out _, out _, out _), Is.False);
+			LoadStageSampler.MapEnd();
+			LoadStageSampler.OnStage("LoadMaps", false);
+			Assert.That(LoadStageSampler.TryDrainBaseline(token, out var stages, out var maps, out _, out _), Is.True);
+			Assert.That(stages, Is.Not.Empty);
+			Assert.That(maps.Count, Is.EqualTo(1));
+
+			LoadStageSampler.ResetForTests();
+			LoadStageSampler.MarkStartupOwner();
+			LoadStageSampler.MarkNextWorld(WorldType.Regular);
+			LoadStageSampler.OnStage("NewWorld", true);
+			LoadStageSampler.OnStage("NewWorld", false);
+			token = LoadStageSampler.FirstRealWorldToken(WorldType.Regular);
+			for (var i = 0; i < LoadStageSampler.StageCapacity; i++)
+			{
+				LoadStageSampler.OnStage("StartGame", true);
+				LoadStageSampler.OnStage("StartGame", false);
+			}
+
+			Assert.That(LoadStageSampler.TryDrainBaseline(token, out _, out _, out _, out _), Is.False);
+			Assert.That(LoadStageSampler.DrainStages(out var dropped), Is.Not.Empty);
+			Assert.That(dropped, Is.GreaterThan(0));
+		}
+		[Test]
+		public void PreWorldWorkerIsSharedAndPreservedOnUnknown()
+		{
+			LoadStageSampler.ResetForTests();
+			LoadStageSampler.MarkStartupOwner();
+			LoadStageSampler.OnStage("LoadMaps", true);
+			var worker = new System.Threading.Thread(() => { LoadStageSampler.MapBegin("not-output"); LoadStageSampler.MapEnd(); });
+			worker.Start();
+			worker.Join();
+			LoadStageSampler.OnStage("LoadMaps", false);
+			LoadStageSampler.MarkNextWorld(WorldType.Regular);
+			LoadStageSampler.OnStage("NewWorld", true);
+			LoadStageSampler.OnStage("NewWorld", false);
+			var token = LoadStageSampler.FirstRealWorldToken(WorldType.Regular);
+			Assert.That(LoadStageSampler.TryDrainBaseline(token, out _, out _, out _, out _), Is.False);
+			var maps = LoadStageSampler.DrainMaps(out _);
+			Assert.That(maps.Count, Is.EqualTo(1));
+			Assert.That(maps[0].LoadIndex, Is.EqualTo(-1));
+		}
+
+		[Test]
+		public void ShellmapFirstOneShotRetainsForeignAndSelectedOverheadExcludesIt()
+		{
+			LoadStageSampler.ResetForTests();
+			LoadStageSampler.MarkStartupOwner();
+			var clock = new StepClock();
+			LoadStageSampler.Clock = clock.Read;
+			// Real shellmap order: outer timer starts before the world is marked.
+			LoadStageSampler.OnStage("StartGame", true);
+			LoadStageSampler.MarkNextWorld(WorldType.Shellmap);
+			LoadStageSampler.OnStage("NewWorld", true);
+			LoadStageSampler.OnStage("NewWorld", false);
+			LoadStageSampler.OnStage("StartGame", false);
+			LoadStageSampler.MarkNextWorld(WorldType.Regular);
+			LoadStageSampler.OnStage("NewWorld", true);
+			LoadStageSampler.OnStage("NewWorld", false);
+			var token = LoadStageSampler.FirstRealWorldToken(WorldType.Regular);
+			Assert.That(LoadStageSampler.TryDrainBaseline(token, out var stages, out _, out var ticks, out var completed), Is.True);
+			Assert.That(stages.All(x => x.LoadIndex == token), Is.True);
+			Assert.That(stages.Any(x => x.Stage == "StartGame"), Is.False);
+			Assert.That(completed, Is.EqualTo(1));
+			Assert.That(ticks, Is.EqualTo(stages.Where(x => !x.Begin).Sum(x => x.BeginSelfTicks)));
+			Assert.That(LoadStageSampler.ProbeTotalTicks, Is.GreaterThan(ticks));
+			Assert.That(LoadStageSampler.TryDrainBaseline(token, out _, out _, out _, out _), Is.False);
+			var retained = LoadStageSampler.DrainStages(out _);
+			Assert.That(retained.Count(x => x.Stage == "StartGame"), Is.EqualTo(2));
+			Assert.That(retained.Count(x => x.Stage == "NewWorld"), Is.EqualTo(2));
+		}
+
+		[Test]
+		public void DirectRegularStartKeepsBothOuterTimerEdges()
+		{
+			LoadStageSampler.ResetForTests();
+			LoadStageSampler.MarkStartupOwner();
+			LoadStageSampler.OnStage("StartGame", true);
+			LoadStageSampler.MarkNextWorld(WorldType.Regular);
+			LoadStageSampler.OnStage("NewWorld", true);
+			LoadStageSampler.OnStage("NewWorld", false);
+			LoadStageSampler.OnStage("StartGame", false);
+			var token = LoadStageSampler.FirstRealWorldToken(WorldType.Regular);
+			Assert.That(LoadStageSampler.TryDrainBaseline(token, out var stages, out _, out _, out _), Is.True);
+			var outer = stages.Where(x => x.Stage == "StartGame").ToArray();
+			Assert.That(outer.Length, Is.EqualTo(2));
+			Assert.That(outer[0].Begin, Is.True);
+			Assert.That(outer[1].Begin, Is.False);
+			Assert.That(outer.All(x => x.LoadIndex == token), Is.True);
+		}
 		// A clock that moves forward a fixed step on every read, so every probe interval is positive and deterministic.
 		sealed class StepClock
 		{

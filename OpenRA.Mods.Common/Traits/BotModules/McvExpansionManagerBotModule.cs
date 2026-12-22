@@ -204,6 +204,13 @@ namespace OpenRA.Mods.Common.Traits
 		int pathDistanceSquareFactor = 1;
 		int factorGeneration = -1;
 
+		// The unknown-ground fallback path-searches at most this many regions per call (nearest by straight distance first).
+		const int UnknownRegionPathCandidates = 4;
+
+		/// <summary>How many times the CheckResource fallback chose an unknown (never observed) region. A DEV logger reads it for the post-game
+		/// <c>picks_on_unknown</c> count; the engine writes no rows. It is a counter, not saved, and nothing in the engine reads it.</summary>
+		public int UnknownRegionPicks { get; private set; }
+
 		public McvExpansionManagerBotModule(Actor self, McvExpansionManagerBotModuleInfo info)
 			: base(info)
 		{
@@ -427,9 +434,11 @@ namespace OpenRA.Mods.Common.Traits
 
 					for (var i = 0; i < resourceMapModule.GetIndicesLength(); i++)
 					{
-						var indiceCenter = resourceMapModule.GetIndice(i).IndiceCenter;
+						var cb_indice = resourceMapModule.GetIndice(i);
+						var indiceCenter = cb_indice.IndiceCenter;
 
-						if (lastFailedCheckSpot == indiceCenter)
+						// Unknown ground reads zero threat because nothing was seen there, which is not "safe": it is not a candidate here.
+						if (cb_indice.Knowledge == RegionKnowledge.NotReady || lastFailedCheckSpot == indiceCenter)
 							continue;
 
 						var attraction = indiceSideLengthSquare >> 1;
@@ -471,6 +480,8 @@ namespace OpenRA.Mods.Common.Traits
 						}
 					}
 
+					// No known candidate: stay and deploy where the MCV is, as before (USER rule: an MCV never wanders). The unknown-ground
+					// fallback belongs to CheckResource only.
 					return (cb_suitablespot ?? mcv.Location, cb_best, cb_checkspot);
 
 				/*
@@ -520,6 +531,11 @@ namespace OpenRA.Mods.Common.Traits
 						var resourceCreatorLocs = indice.ResourceCreatorLocs;
 
 						if ((failedAttempts > maxFailedAttempts >> 1 && resourceCellsCount <= thresholdRes) || lastFailedCheckSpot == indiceCenter)
+							continue;
+
+						// Nothing was ever seen of this region: it is not ranked on what a stray actor might say, and it is not "empty".
+						// RankUnknownRegions covers it, last and by distance only, when no known region is left.
+						if (indice.Knowledge == RegionKnowledge.NotReady)
 							continue;
 
 						// A region with neither resource cells nor a creator has no place to go: its (0,0) centre is not a destination.
@@ -593,8 +609,9 @@ namespace OpenRA.Mods.Common.Traits
 						}
 					}
 
+					// C-3: with no region the bot knows anything about to rank, it is not stranded: unknown ground is ranked last, by distance only.
 					if (cr_suitablespot == null)
-						return (null, int.MinValue, null);
+						return RankUnknownRegions(mcv, mobile, indiceSideLengthSquare);
 
 					return (cr_suitablespot, cr_best, cr_checkspot);
 
@@ -604,6 +621,46 @@ namespace OpenRA.Mods.Common.Traits
 				default:
 					return (null, int.MinValue, null);
 			}
+		}
+
+		// C-3. CheckResource's fallback when no region with known content is a candidate: the NotReady regions (nothing of them was ever seen)
+		// ranked by distance alone, so a classic bot on a shrouded map still has somewhere to go, and going there is scouting. NO content is read:
+		// no resource count, creator, threat or refinery (reading them would be reading what the bot has not seen), and no random draw.
+		// Cost (C1, no lag spike): every unknown region is ranked by STRAIGHT distance (arithmetic only); only the UnknownRegionPathCandidates
+		// nearest are path-searched, nearest first, and the first reachable one is taken. At most that many path searches per call.
+		(CPos? Location, int Attraction, CPos? CheckSpot) RankUnknownRegions(Actor mcv, Mobile mobile, int indiceSideLengthSquare)
+		{
+			Span<int> nearestIndex = stackalloc int[UnknownRegionPathCandidates];
+			Span<int> nearestAttraction = stackalloc int[UnknownRegionPathCandidates];
+			var found = 0;
+			for (var i = 0; i < resourceMapModule.GetIndicesLength(); i++)
+			{
+				var indice = resourceMapModule.GetIndice(i);
+				if (indice.Knowledge != RegionKnowledge.NotReady || lastFailedCheckSpot == indice.IndiceCenter)
+					continue;
+
+				var attraction = (indiceSideLengthSquare >> 1) - (indice.IndiceCenter - mcv.Location).LengthSquared / pathDistanceSquareFactor;
+				foreach (var (othermcv, dest) in activeMCVs)
+				{
+					if (dest == indice.IndiceCenter && othermcv != mcv)
+						attraction -= indiceSideLengthSquare << 1;
+				}
+
+				// Keep the best UnknownRegionPathCandidates, best first; on a tie the earlier region stays ahead.
+				ResourceRegionMath.KeepBest(nearestIndex, nearestAttraction, ref found, attraction, i);
+			}
+
+			for (var n = 0; n < found; n++)
+			{
+				var center = resourceMapModule.GetIndice(nearestIndex[n]).IndiceCenter;
+				if (mobile != null && pathfinder.FindPathToTargetCells(mcv, mcv.Location, [center], BlockedByActor.None) == PathFinder.NoPath)
+					continue;
+
+				UnknownRegionPicks++;
+				return (center, nearestAttraction[n], center);
+			}
+
+			return (null, int.MinValue, null);
 		}
 
 		int CalculateThreats(int indiceSideLengthSquare, int index)

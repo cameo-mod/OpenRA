@@ -145,6 +145,65 @@ namespace OpenRA.Support
 		static int gcStartGen2;
 
 #if CAMEO_DEV_LOGGING
+		// Independent of the span stack. Keep the 16 longest qualifying callbacks in this window.
+		static readonly CallbackRow[] callbacks = new CallbackRow[SlowRecords];
+		static int callbackCount;
+		readonly record struct CallbackRow(string Family, int Tick, long Us, long JitUs, long PauseUs);
+
+		internal readonly record struct CallbackClock(string Family, int Tick, long Stamp, long Jit, long Pause)
+		{
+			internal static CallbackClock Begin(int tick, Delegate action, object effect)
+			{
+				if (!enabled || tick <= 10)
+					return default;
+
+				string family;
+				if (action == null)
+					family = effect?.GetType().FullName == "OpenRA.Mods.Common.Projectiles.Bullet" ? "Bullet" : null;
+				else
+				{
+					var type = OwnerOf(action);
+					family = (type?.DeclaringType ?? type)?.FullName switch
+					{
+						"OpenRA.Mods.Common.Activities.Transform" => "Transform",
+						"OpenRA.Mods.Common.Activities.CaptureActor" => "CaptureActor",
+						"OpenRA.Mods.Common.Traits.ProductionQueue" => "ProductionQueue",
+						"OpenRA.Mods.Common.Traits.PlaceBuilding" => "PlaceBuilding",
+						_ => null
+					};
+				}
+
+				return family == null ? default : Sample(family, tick);
+			}
+
+			internal static CallbackClock Sample(string family, int tick) =>
+				new(family, tick, Stopwatch.GetTimestamp(), System.Runtime.JitInfo.GetCompilationTime(currentThread: true).Ticks,
+					GC.GetTotalPauseDuration().Ticks);
+
+			internal void Finish(CallbackClock end)
+			{
+				var us = (end.Stamp - Stamp) * 1000000L / Stopwatch.Frequency;
+				if (us < 5000 || !enabled)
+					return;
+
+				var slot = callbackCount;
+				if (slot == callbacks.Length)
+				{
+					slot = 0;
+					for (var i = 1; i < callbacks.Length; i++)
+						if (callbacks[i].Us < callbacks[slot].Us)
+							slot = i;
+
+					if (us <= callbacks[slot].Us)
+						return;
+				}
+				else
+					callbackCount++;
+
+				callbacks[slot] = new CallbackRow(Family, Tick, us, (end.Jit - Jit) / 10, (end.Pause - Pause) / 10);
+			}
+		}
+
 		// One synchronous action at a time. Never retain actors or issue a second SimAgg span.
 		[ThreadStatic]
 		static Boarding boarding;
@@ -271,6 +330,9 @@ namespace OpenRA.Support
 		{
 #if CAMEO_DEV_LOGGING
 			MoveSearchMetrics.Reset();
+			allocationCount = allocationDropped = 0;
+			orderBytes = renderBytes = 0;
+			orderCalls = renderCalls = 0;
 #endif
 			depth = 0;
 			chainChild = 0;
@@ -307,6 +369,7 @@ namespace OpenRA.Support
 			overflowCalls = 0;
 			windowWorldTicks = 0;
 #if CAMEO_DEV_LOGGING
+			callbackCount = 0;
 			// tickBotTicks and tickBotBytes belong to the tick in progress (BeginTick and EndTick clear them), so they are kept here.
 			windowBotBytes = 0;
 			gaugeByName.Clear();
@@ -418,6 +481,7 @@ namespace OpenRA.Support
 			chainDepth = 0;
 			currentTick = worldTick;
 #if CAMEO_DEV_LOGGING
+			allocationStart = GC.GetAllocatedBytesForCurrentThread();
 			tickBotTicks = 0;
 			tickBotBytes = 0;
 #endif
@@ -432,6 +496,14 @@ namespace OpenRA.Support
 			End(start, SimPass.WorldTick, typeof(World));
 			windowWorldTicks++;
 #if CAMEO_DEV_LOGGING
+			if (allocationCount < allocationRows.Length)
+				allocationRows[allocationCount++] = (currentTick, GC.GetAllocatedBytesForCurrentThread() - allocationStart,
+					orderBytes, orderCalls, renderBytes, renderCalls);
+			else
+				allocationDropped++;
+
+			orderBytes = renderBytes = 0;
+			orderCalls = renderCalls = 0;
 			tickMicros.Add(tickBotTicks * 1000000 / Stopwatch.Frequency);
 			tickBytes.Add(tickBotBytes);
 			windowBotBytes += tickBotBytes;
@@ -489,8 +561,44 @@ namespace OpenRA.Support
 					+ " last=" + g.Last.ToString(CultureInfo.InvariantCulture));
 		}
 
+		// Record a completed world step and all order attempts and frames since the previous step.
+		static readonly (int Tick, long World, long Orders, int Attempts, long Render, int Frames)[] allocationRows =
+			new (int, long, long, int, long, int)[1024];
+		static long allocationStart, orderBytes, renderBytes;
+		static int allocationCount, allocationDropped, orderCalls, renderCalls;
+
+		internal static long StartPassBytes() => enabled ? GC.GetAllocatedBytesForCurrentThread() : -1;
+
+		internal static void EndPassBytes(long start, SimPass pass)
+		{
+			if (!enabled || start < 0)
+				return;
+
+			var bytes = GC.GetAllocatedBytesForCurrentThread() - start;
+			if (pass == SimPass.Orders)
+			{
+				orderBytes += bytes;
+				orderCalls++;
+			}
+			else if (pass == SimPass.Render)
+			{
+				renderBytes += bytes;
+				renderCalls++;
+			}
+		}
+
 		static void AddBotTickAggregate(List<string> lines)
 		{
+			for (var i = 0; i < allocationCount; i++)
+			{
+				var r = allocationRows[i];
+				lines.Add(FormattableString.Invariant($"tick_alloc tick={r.Tick} world_b={r.World} orders_b={r.Orders} attempts={r.Attempts} render_b={r.Render} frames={r.Frames}"));
+			}
+
+			if (allocationDropped != 0)
+				lines.Add(FormattableString.Invariant($"tick_alloc_cap dropped={allocationDropped}"));
+
+			allocationCount = allocationDropped = 0;
 			lines.Add("bot_tick_agg ticks=" + tickMicros.Total.ToString(CultureInfo.InvariantCulture)
 				+ " overflow_ticks=" + tickMicros.Overflow.ToString(CultureInfo.InvariantCulture)
 				+ " max_us=" + tickMicros.Max.ToString(CultureInfo.InvariantCulture)
@@ -768,6 +876,12 @@ namespace OpenRA.Support
 				lines.Add("overflow calls=" + overflowCalls.ToString(CultureInfo.InvariantCulture) + " capacity=" + Capacity.ToString(CultureInfo.InvariantCulture));
 
 #if CAMEO_DEV_LOGGING
+			for (var i = 0; i < callbackCount; i++)
+			{
+				var row = callbacks[i];
+				lines.Add(FormattableString.Invariant($"callback family={row.Family} tick={row.Tick} us={row.Us} jit_us={row.JitUs} gc_pause_us={row.PauseUs}"));
+			}
+
 			AddBotTickAggregate(lines);
 			AddGauges(lines);
 			MoveSearchMetrics.Drain(lines);

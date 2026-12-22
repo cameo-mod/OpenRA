@@ -1375,6 +1375,17 @@ namespace OpenRA.Server
 			}
 		}
 
+#if CAMEO_DEV_LOGGING
+		internal static int? LocalWorldSeed(string raw, ServerType type, int clients, bool loadingSave)
+		{
+			if (type != ServerType.Local || clients != 1 || loadingSave)
+				return null;
+
+			return int.TryParse(raw, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var value)
+				? value : (int?)null;
+		}
+
+#endif
 		public void StartGame()
 		{
 			lock (LobbyInfoLock)
@@ -1392,6 +1403,18 @@ namespace OpenRA.Server
 				// TODO: Enable for multiplayer (non-dedicated servers only) once the lobby UI has been created
 				LobbyInfo.GlobalSettings.EnableGameSaves = Type != ServerType.Dedicated && LobbyInfo.NonBotClients.Count() == 1;
 
+#if CAMEO_DEV_LOGGING
+				var rawSeed = new Arguments(Environment.GetCommandLineArgs()).GetValue("Launch.CameoWorldSeed", null);
+				if (rawSeed != null)
+				{
+					var pinned = LocalWorldSeed(rawSeed, Type, LobbyInfo.NonBotClients.Count(), GameSave != null);
+					if (pinned.HasValue)
+						LobbyInfo.GlobalSettings.RandomSeed = pinned.Value;
+
+					Log.Write("server", $"SEED-PIN-01 accepted={pinned.HasValue} seed={LobbyInfo.GlobalSettings.RandomSeed}");
+				}
+
+#endif
 				// Player list for win/loss tracking
 				// HACK: NonCombatant and non-Playable players are set to null to simplify replay tracking
 				// The null padding is needed to keep the player indexes in sync with world.Players on the clients
