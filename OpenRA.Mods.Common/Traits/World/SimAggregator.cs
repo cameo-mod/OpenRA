@@ -36,6 +36,10 @@ namespace OpenRA.Mods.Common.Traits
 		[Desc("Log channel and file name stem.")]
 		public readonly string LogChannel = "sim_agg";
 
+		[Desc("ALLOC-TRAIT-PROBE-01, DEV builds only: also list the bytes allocated per trait, activity and effect type in each window.",
+			"Off by default. The environment variable CAMEO_SIMAGG_ALLOC=1 switches it on for one run without a yaml change.")]
+		public readonly bool AllocByType = false;
+
 		public override object Create(ActorInitializer init) { return new SimAggregator(this); }
 	}
 
@@ -62,6 +66,9 @@ namespace OpenRA.Mods.Common.Traits
 			// the window number, so nothing from the shellmap or an earlier game leaks into this one.
 			SimAgg.Enable(true);
 			running = true;
+#if CAMEO_DEV_LOGGING
+			SimAgg.EnableAllocProbe(info.AllocByType || System.Environment.GetEnvironmentVariable("CAMEO_SIMAGG_ALLOC") == "1");
+#endif
 			Log.Write(info.LogChannel, "start window_ticks=" + info.WindowTicks.ToString(CultureInfo.InvariantCulture)
 				+ " top_rows=" + info.TopRows.ToString(CultureInfo.InvariantCulture)
 				+ " timestamp_frequency=" + System.Diagnostics.Stopwatch.Frequency.ToString(CultureInfo.InvariantCulture));
@@ -84,6 +91,9 @@ namespace OpenRA.Mods.Common.Traits
 			// The partial last window, then off: nothing keeps timing after the game.
 			Flush(self.World);
 			running = false;
+#if CAMEO_DEV_LOGGING
+			SimAgg.EnableAllocProbe(false);
+#endif
 			SimAgg.Enable(false);
 		}
 

@@ -100,6 +100,25 @@ namespace OpenRA.Support
 		static long windowBotBytes;
 		static long[] moduleBytes;
 
+		// ALLOC-TRAIT-PROBE-01 (DEV, off unless EnableAllocProbe(true)): the bytes the game thread allocated in each span and chain item,
+		// without the spans inside it. One GC.GetAllocatedBytesForCurrentThread read at each Begin, End, StartChain and RecordChain.
+		// A window has about 7 million chain items, so only every ProbeTickPeriod-th world tick is read (7: no common factor with the
+		// bot intervals 2, 4, 25, 50, 150). allocProbeArmed = switched on; allocProbe = the tick in progress is a sampled one.
+		const int ProbeTickPeriod = 7;
+		static bool allocProbeArmed;
+		static bool allocProbe;
+		static int probeTicks;
+		static long[] exclusiveBytes;
+		static readonly long[] ByteStart = new long[MaxDepth];
+		static readonly long[] ByteChild = new long[MaxDepth];
+		static int[] sampledCalls;
+		static long chainBytesStart = -1;
+		static long chainBytesFirst = -1;
+		static long chainBytesChild;
+		static long probeReads;
+		static long probeWorldBytes;
+		static double probeNsPerRead;
+
 		// M5 DEV: named gauges (pending-work age, deferred count, ...). Each window keeps the max and the last sample, and the
 		// names in first-seen order (no sort).
 		sealed class GaugeWindow
@@ -333,6 +352,7 @@ namespace OpenRA.Support
 			allocationCount = allocationDropped = 0;
 			orderBytes = renderBytes = 0;
 			orderCalls = renderCalls = 0;
+			ResetProbeStack();
 #endif
 			depth = 0;
 			chainChild = 0;
@@ -359,6 +379,12 @@ namespace OpenRA.Support
 				tickBytes?.Clear();
 				if (moduleBytes != null)
 					Array.Clear(moduleBytes);
+
+				if (exclusiveBytes != null)
+				{
+					Array.Clear(exclusiveBytes);
+					Array.Clear(sampledCalls);
+				}
 #endif
 			}
 
@@ -372,6 +398,9 @@ namespace OpenRA.Support
 			callbackCount = 0;
 			// tickBotTicks and tickBotBytes belong to the tick in progress (BeginTick and EndTick clear them), so they are kept here.
 			windowBotBytes = 0;
+			probeReads = 0;
+			probeWorldBytes = 0;
+			probeTicks = 0;
 			gaugeByName.Clear();
 			gaugeInOrder.Clear();
 #endif
@@ -395,6 +424,14 @@ namespace OpenRA.Support
 			if (depth < MaxDepth)
 				ChildStack[depth] = 0;
 
+#if CAMEO_DEV_LOGGING
+			if (allocProbe && depth < MaxDepth)
+			{
+				ByteChild[depth] = 0;
+				ByteStart[depth] = GC.GetAllocatedBytesForCurrentThread();
+				probeReads++;
+			}
+#endif
 			depth++;
 			return Stopwatch.GetTimestamp();
 		}
@@ -413,11 +450,33 @@ namespace OpenRA.Support
 
 			var incl = Stopwatch.GetTimestamp() - start;
 			long child = 0;
+#if CAMEO_DEV_LOGGING
+			long exclBytes = -1;
+#endif
 			if (depth > 0)
 			{
 				depth--;
 				if (depth < MaxDepth)
+				{
 					child = ChildStack[depth];
+#if CAMEO_DEV_LOGGING
+					if (allocProbe && ByteStart[depth] >= 0)
+					{
+						var inclBytes = GC.GetAllocatedBytesForCurrentThread() - ByteStart[depth];
+						probeReads++;
+						ByteStart[depth] = -1;
+						exclBytes = Math.Max(0, inclBytes - ByteChild[depth]);
+						if (depth > 0 && depth - 1 < MaxDepth)
+							ByteChild[depth - 1] += inclBytes;
+
+						if (depth == chainDepth)
+							chainBytesChild += inclBytes;
+
+						if (pass == SimPass.WorldTick)
+							probeWorldBytes += inclBytes;
+					}
+#endif
+				}
 			}
 
 			if (depth > 0 && depth - 1 < MaxDepth)
@@ -430,8 +489,15 @@ namespace OpenRA.Support
 			if (!enabled)
 				return;
 
-			Record(pass, SlotFor(type), incl, Math.Max(0, incl - child));
+			var slot = SlotFor(type);
+			Record(pass, slot, incl, Math.Max(0, incl - child));
 #if CAMEO_DEV_LOGGING
+			if (exclBytes >= 0)
+			{
+				exclusiveBytes[slot * PassCount + (int)pass] += exclBytes;
+				sampledCalls[slot * PassCount + (int)pass]++;
+			}
+
 			if (pass == SimPass.FrameEnd)
 				Boarding.Flush(start, incl);
 #endif
@@ -484,6 +550,15 @@ namespace OpenRA.Support
 			allocationStart = GC.GetAllocatedBytesForCurrentThread();
 			tickBotTicks = 0;
 			tickBotBytes = 0;
+			if (allocProbeArmed)
+			{
+				allocProbe = worldTick % ProbeTickPeriod == 0;
+				if (allocProbe)
+				{
+					ResetProbeStack();
+					probeTicks++;
+				}
+			}
 #endif
 			return Begin();
 		}
@@ -531,6 +606,92 @@ namespace OpenRA.Support
 			tickBotTicks += now - start;
 			tickBotBytes += bytes;
 			moduleBytes[SlotFor(owner?.GetType())] += bytes;
+		}
+
+		/// <summary>ALLOC-TRAIT-PROBE-01, DEV only: true while the per-type allocation rows are being collected.</summary>
+		public static bool AllocProbeOn => allocProbeArmed;
+
+		/// <summary>
+		/// ALLOC-TRAIT-PROBE-01, DEV only. Switches the per-type allocation rows on or off; off by default, and off when aggregation
+		/// has never been enabled. Call it after Enable(true). It reads allocation counters only and no game state.
+		/// Only every seventh world tick is read, so the rows are a sample: multiply by the period for a window total.
+		/// </summary>
+		public static void EnableAllocProbe(bool on)
+		{
+			allocProbe = allocProbeArmed = false;
+			if (!on || inclusive == null)
+				return;
+
+			exclusiveBytes ??= new long[Capacity * PassCount];
+			sampledCalls ??= new int[Capacity * PassCount];
+			Array.Clear(exclusiveBytes);
+			Array.Clear(sampledCalls);
+			ResetProbeStack();
+			probeReads = 0;
+			probeWorldBytes = 0;
+			probeTicks = 0;
+
+			// The cost of one read on this machine, measured once, so that every window can state what the probe cost.
+			const int Samples = 100000;
+			long sum = 0;
+			var start = Stopwatch.GetTimestamp();
+			for (var i = 0; i < Samples; i++)
+				sum += GC.GetAllocatedBytesForCurrentThread();
+
+			probeNsPerRead = sum < 0 ? 0 : (Stopwatch.GetTimestamp() - start) * 1e9 / Stopwatch.Frequency / Samples;
+			// Until the first BeginTick decides, spans are read: a test or a caller without world ticks still gets rows.
+			allocProbe = allocProbeArmed = true;
+		}
+
+		/// <summary>
+		/// ALLOC-TRAIT-PROBE-01, DEV only. A chain that runs inside another chain's item (a child activity ticked by its parent) calls this
+		/// before it starts and RestoreChainBytes when it has ended, so the outer item keeps its own bytes. No counter is read.
+		/// </summary>
+		public static (long Start, long First, long Child) SaveChainBytes() =>
+			allocProbe ? (chainBytesStart, chainBytesFirst, chainBytesChild) : (-1, -1, 0);
+
+		/// <summary>Puts the outer chain item back; everything the inner chain covered counts as a child of the outer item.</summary>
+		public static void RestoreChainBytes((long Start, long First, long Child) outer)
+		{
+			if (!allocProbe || outer.Start < 0 || chainBytesFirst < 0)
+				return;
+
+			var inner = chainBytesStart - chainBytesFirst;
+			chainBytesStart = outer.Start;
+			chainBytesFirst = outer.First;
+			chainBytesChild = outer.Child + Math.Max(0, inner);
+		}
+
+		// No span or chain item is open as far as the probe knows: an End or RecordChain without its own start records no bytes.
+		static void ResetProbeStack()
+		{
+			Array.Fill(ByteStart, -1L);
+			chainBytesStart = chainBytesFirst = -1;
+			chainBytesChild = 0;
+		}
+
+		// The rows by exclusive bytes, how much of the world tick they explain, and what the probe itself cost in this window.
+		// The cost counts every read of the window (also those outside the world tick) against the world tick time, so it is an upper bound.
+		static void AddAllocRows(List<string> lines, List<int> cells, int topRows, long worldTicks)
+		{
+			long listed = 0;
+			foreach (var i in cells)
+				if (RunsInsideWorldTick((SimPass)(i % PassCount)))
+					listed += exclusiveBytes[i];
+
+			var costMs = probeReads * probeNsPerRead / 1e6;
+			var worldMs = Ms(worldTicks);
+			lines.Add(FormattableString.Invariant($"alloc_probe world_b={probeWorldBytes} listed_b={listed} reads={probeReads} sample_ticks={probeTicks} period={ProbeTickPeriod}")
+				+ " ns_per_read=" + F(probeNsPerRead) + " est_cost_ms=" + F(costMs)
+				+ " pct_of_world_tick=" + F(worldMs > 0 ? costMs * 100 / worldMs : 0));
+
+			cells.Sort((a, b) => exclusiveBytes[b].CompareTo(exclusiveBytes[a]));
+			for (var k = 0; k < cells.Count && k < topRows && exclusiveBytes[cells[k]] > 0; k++)
+			{
+				var i = cells[k];
+				lines.Add(FormattableString.Invariant(
+					$"alloc_row {(SimPass)(i % PassCount)} {TypeName(i / PassCount)} calls={calls[i]} sampled_calls={sampledCalls[i]} excl_b={exclusiveBytes[i]} per_call_b={exclusiveBytes[i] / Math.Max(1, sampledCalls[i])}"));
+			}
 		}
 
 		/// <summary>DEV only (M5): records one sample of a named gauge for the current window. Keeps the max and the last sample; no-op when off.</summary>
@@ -640,6 +801,14 @@ namespace OpenRA.Support
 		{
 			chainChild = 0;
 			chainDepth = depth;
+#if CAMEO_DEV_LOGGING
+			if (allocProbe)
+			{
+				chainBytesChild = 0;
+				chainBytesStart = chainBytesFirst = GC.GetAllocatedBytesForCurrentThread();
+				probeReads++;
+			}
+#endif
 		}
 
 		/// <summary>Called by PerfTickLogger.LogLongTick when on: closes the chain item that ran for the given ticks.</summary>
@@ -647,7 +816,20 @@ namespace OpenRA.Support
 		{
 			var excl = incl - chainChild;
 			chainChild = 0;
-			Record(PassFromName(passName), SlotFor(item?.GetType()), incl, excl < 0 ? 0 : excl);
+			var pass = PassFromName(passName);
+			var slot = SlotFor(item?.GetType());
+			Record(pass, slot, incl, excl < 0 ? 0 : excl);
+#if CAMEO_DEV_LOGGING
+			if (allocProbe && chainBytesStart >= 0)
+			{
+				var now = GC.GetAllocatedBytesForCurrentThread();
+				probeReads++;
+				exclusiveBytes[slot * PassCount + (int)pass] += Math.Max(0, now - chainBytesStart - chainBytesChild);
+				sampledCalls[slot * PassCount + (int)pass]++;
+				chainBytesStart = now;
+				chainBytesChild = 0;
+			}
+#endif
 		}
 
 		static SimPass PassFromName(string name)
@@ -848,6 +1030,11 @@ namespace OpenRA.Support
 					+ " max_ms=" + F(Ms(maxTicks[i]))
 					+ " mean_us=" + F(Ms(inclusive[i]) * 1000.0 / calls[i]));
 			}
+
+#if CAMEO_DEV_LOGGING
+			if (allocProbeArmed)
+				AddAllocRows(lines, cells, topRows, world.InclusiveTicks);
+#endif
 
 			if (pathRebuilds != null)
 				foreach (var (caller, totals) in pathRebuilds)

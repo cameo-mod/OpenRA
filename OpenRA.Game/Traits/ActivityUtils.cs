@@ -22,6 +22,10 @@ namespace OpenRA.Traits
 			if (act == null)
 				return act;
 
+#if CAMEO_DEV_LOGGING
+			// ALLOC-TRAIT-PROBE-01: a child activity ticks inside its parent's chain item; keep the parent's byte stamp over the inner chain.
+			var outerBytes = SimAgg.SaveChainBytes();
+#endif
 			var start = PerfTickLogger.GetTimestamp();
 			do
 			{
@@ -33,6 +37,9 @@ namespace OpenRA.Traits
 			}
 			while (act != null);
 
+#if CAMEO_DEV_LOGGING
+			SimAgg.RestoreChainBytes(outerBytes);
+#endif
 			return act;
 		}
 	}
