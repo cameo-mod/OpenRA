@@ -134,16 +134,17 @@ namespace OpenRA
 			renderPlayer = LocalPlayer;
 		}
 
-		public readonly Actor WorldActor;
+		// LEAK_CUT_01: the settable members below are dropped at the end of Dispose.
+		public Actor WorldActor { get; private set; }
 
 		public readonly Map Map;
 
-		public readonly IActorMap ActorMap;
-		public readonly ScreenMap ScreenMap;
+		public IActorMap ActorMap { get; private set; }
+		public ScreenMap ScreenMap { get; private set; }
 		public readonly WorldType Type;
 
-		public readonly IValidateOrder[] OrderValidators;
-		readonly INotifyPlayerDisconnected[] notifyDisconnected;
+		public IValidateOrder[] OrderValidators { get; private set; }
+		INotifyPlayerDisconnected[] notifyDisconnected;
 
 		readonly GameInformation gameInfo;
 
@@ -166,8 +167,8 @@ namespace OpenRA
 			}
 		}
 
-		public readonly ISelection Selection;
-		public readonly IControlGroups ControlGroups;
+		public ISelection Selection { get; private set; }
+		public IControlGroups ControlGroups { get; private set; }
 
 		public void CancelInputMode() { OrderGenerator = (IOrderGenerator)defaultOrderGeneratorType.GetConstructor([typeof(World)])?.Invoke([this]); }
 
@@ -649,6 +650,41 @@ namespace OpenRA
 			Map.Dispose();
 
 			Game.FinishBenchmark();
+
+			// LEAK_CUT_01: every end-of-game record is written by now. Whoever still references this world
+			// (a leaked closure, widget or order manager) must hold a small shell, not the whole game.
+			ReleaseGameData();
+		}
+
+		void ReleaseGameData()
+		{
+			orderGenerator = null;
+			effects.Clear();
+			unpartitionedEffects.Clear();
+			syncedEffects.Clear();
+			actors.Clear();
+			TraitDict.Clear();
+
+			GameOver = () => { };
+			ActorAdded = _ => { };
+			ActorRemoved = _ => { };
+			RenderPlayerChanged = null;
+
+			gameInfo.ReleaseRuntimePlayers();
+			Players = [];
+			LocalPlayer = null;
+			renderPlayer = null;
+
+			WorldActor = null;
+			ActorMap = null;
+			ScreenMap = null;
+			Selection = null;
+			ControlGroups = null;
+			OrderValidators = [];
+			notifyDisconnected = [];
+
+			if (OrderManager.World == this)
+				OrderManager.World = null;
 		}
 
 		public void OutOfSync()

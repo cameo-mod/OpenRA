@@ -171,6 +171,9 @@ namespace OpenRA.Widgets
 
 			while (WindowList.Count > 0)
 				CloseWindow();
+
+			// LEAK_CUT_01: the hovered widget was just removed; do not keep its tree (and its world) alive until the next mouse move.
+			MouseOverWidget = null;
 		}
 
 		public static void ResetTooltips()

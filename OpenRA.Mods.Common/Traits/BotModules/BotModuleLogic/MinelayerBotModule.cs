@@ -74,6 +74,10 @@ namespace OpenRA.Mods.Common.Traits
 		readonly Predicate<Actor> unitCannotBeOrderedOrIsBusy;
 		readonly CPos?[] conflictPositionQueue;
 		readonly CPos?[] favoritePositions;
+		readonly WallAwareTargetTypes ignoredEnemyTargetTypes;
+		readonly WallAwareTargetTypes awayFromAlliedTargetTypes;
+		readonly WallAwareTargetTypes awayFromEnemyTargetTypes;
+		readonly WallAwareTargetTypes useEnemyLocationTargetTypes;
 
 		int minAssignRoleDelayTicks;
 		int conflictPositionLength;
@@ -93,6 +97,10 @@ namespace OpenRA.Mods.Common.Traits
 			unitCannotBeOrderedOrIsBusy = a => unitCannotBeOrdered(a) || !a.IsIdle;
 			conflictPositionQueue = new CPos?[MaxPositionCacheLength];
 			favoritePositions = new CPos?[MaxPositionCacheLength];
+			ignoredEnemyTargetTypes = new WallAwareTargetTypes(info.IgnoredEnemyTargetTypes);
+			awayFromAlliedTargetTypes = new WallAwareTargetTypes(info.AwayFromAlliedTargetTypes);
+			awayFromEnemyTargetTypes = new WallAwareTargetTypes(info.AwayFromEnemyTargetTypes);
+			useEnemyLocationTargetTypes = new WallAwareTargetTypes(info.UseEnemyLocationTargetTypes);
 		}
 
 		protected override void TraitEnabled(Actor self)
@@ -315,7 +323,7 @@ namespace OpenRA.Mods.Common.Traits
 				return false;
 
 			var targetTypes = actor.GetEnabledTargetTypes();
-			return !targetTypes.IsEmpty && !targetTypes.Overlaps(Info.IgnoredEnemyTargetTypes);
+			return !targetTypes.IsEmpty && !ignoredEnemyTargetTypes.Overlaps(targetTypes);
 		}
 
 		(bool HasInvalidActors, bool HasEnemyNearby) HasInvalidActorInCircle(WPos pos, WDist dist)
@@ -327,14 +335,14 @@ namespace OpenRA.Mods.Common.Traits
 				if (actor.Owner.RelationshipWith(player) == PlayerRelationship.Ally)
 				{
 					var targetTypes = actor.GetEnabledTargetTypes();
-					return !targetTypes.IsEmpty && targetTypes.Overlaps(Info.AwayFromAlliedTargetTypes);
+					return !targetTypes.IsEmpty && awayFromAlliedTargetTypes.Overlaps(targetTypes);
 				}
 
 				if (actor.Owner.RelationshipWith(player) == PlayerRelationship.Enemy)
 				{
 					hasEnemyActor = true;
 					var targetTypes = actor.GetEnabledTargetTypes();
-					return !targetTypes.IsEmpty && targetTypes.Overlaps(Info.AwayFromEnemyTargetTypes);
+					return !targetTypes.IsEmpty && awayFromEnemyTargetTypes.Overlaps(targetTypes);
 				}
 
 				return false;
@@ -367,7 +375,7 @@ namespace OpenRA.Mods.Common.Traits
 
 			var targetTypes = self.GetEnabledTargetTypes();
 			CPos pos;
-			if (!targetTypes.IsEmpty && targetTypes.Overlaps(Info.UseEnemyLocationTargetTypes))
+			if (!targetTypes.IsEmpty && useEnemyLocationTargetTypes.Overlaps(targetTypes))
 				pos = e.Attacker.Location;
 			else
 				pos = self.Location;

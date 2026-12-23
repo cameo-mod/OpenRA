@@ -130,6 +130,8 @@ namespace OpenRA.Mods.Common.Traits
 			[Desc("What types should the desired targets of this power be?")]
 			public readonly BitSet<TargetableType> Types = new("Air", "Ground", "Water");
 
+			readonly WallAwareTargetTypes typesForBots;
+
 			[Desc("How attractive are these types of targets?")]
 			public readonly int Attractiveness = 100;
 
@@ -142,6 +144,7 @@ namespace OpenRA.Mods.Common.Traits
 			public Consideration(MiniYaml yaml)
 			{
 				FieldLoader.Load(this, yaml);
+				typesForBots = new WallAwareTargetTypes(Types);
 			}
 
 			/// <summary>Evaluates a single actor according to the rules defined in this consideration.</summary>
@@ -156,7 +159,7 @@ namespace OpenRA.Mods.Common.Traits
 				if (!a.IsTargetableBy(firedBy.PlayerActor) || !a.CanBeViewedByPlayer(firedBy))
 					return 0;
 
-				if (Types.Overlaps(a.GetEnabledTargetTypes()))
+				if (typesForBots.Overlaps(a.GetEnabledTargetTypes()))
 				{
 					switch (TargetMetric)
 					{
@@ -189,7 +192,7 @@ namespace OpenRA.Mods.Common.Traits
 				if (fa == null || !fa.IsValid || !fa.Visible)
 					return 0;
 
-				if (Types.Overlaps(fa.TargetTypes))
+				if (typesForBots.Overlaps(fa.TargetTypes))
 				{
 					switch (TargetMetric)
 					{

@@ -16,6 +16,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -64,6 +65,94 @@ namespace OpenRA
 		public readonly string players_block;
 		public readonly int mapformat;
 		public readonly string game_mod;
+	}
+
+	/// <summary>
+	/// MAP-RULES-LOAD-01: what the maps of one scan share while their custom rules are read: the mod-only part of the rules merge,
+	/// and one ActorInfo per resolved world or player node. A local of MapCache.LoadMaps: nothing is kept after the scan, nothing is
+	/// written to disk, and a map loaded later (in the menu or in a game) does not use it.
+	/// </summary>
+	public sealed class MapRulesPass
+	{
+		readonly Lock sync = new();
+		readonly ConditionalWeakTable<MiniYaml, ActorInfo> actors = new();
+		MiniYamlNode[][] prefixRules;
+		MiniYaml.MergePrefix prefix;
+		bool prefixTried;
+
+#if CAMEO_DEV_LOGGING
+		// DEV split timer. The scan runs on one thread; these are plain sums.
+		internal long DevRulesMaps;
+		internal long DevPassMaps;
+		internal long DevActorsBuilt;
+		internal long DevActorsShared;
+		internal long DevPrefixTicks;
+		internal long DevSourceTicks;
+		internal long DevMergeTicks;
+		internal long DevActorTicks;
+
+		/// <summary>One line for the debug log, written by MapCache.LoadMaps after the scan.</summary>
+		public string DevSummary()
+		{
+			static string Ms(long ticks) => (ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency).ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+			return $"Map rules pass: {DevRulesMaps} maps with a Rules section, {DevPassMaps} on the shared prefix, {DevRulesMaps - DevPassMaps} on the old path; " +
+				$"top-level keys reused {prefix?.KeysReused ?? 0}, resolved again {prefix?.KeysResolved ?? 0}; " +
+				$"actor infos built {DevActorsBuilt}, shared {DevActorsShared}; " +
+				$"ms: prefix {Ms(DevPrefixTicks)}, map sources {Ms(DevSourceTicks)}, merge {Ms(DevMergeTicks)}, actor infos {Ms(DevActorTicks)}";
+		}
+#endif
+
+		/// <summary>The mod-only part of the merge, computed at the first call. Null when it cannot be used: the caller takes the old path.</summary>
+		internal MiniYaml.MergePrefix Prefix(MiniYamlNode[][] modDataRules, Func<MiniYamlNode, bool> loadable)
+		{
+			lock (sync)
+			{
+				if (!prefixTried || !ReferenceEquals(prefixRules, modDataRules))
+				{
+#if CAMEO_DEV_LOGGING
+					var stamp = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
+					prefixTried = true;
+					prefixRules = modDataRules;
+					try
+					{
+						prefix = MiniYaml.CreateMergePrefix(modDataRules.Select(x => x.Where(loadable).ToList()));
+					}
+					catch (Exception)
+					{
+						// The old path meets the same error for every map and reports it.
+						prefix = null;
+					}
+#if CAMEO_DEV_LOGGING
+					DevPrefixTicks += System.Diagnostics.Stopwatch.GetTimestamp() - stamp;
+#endif
+				}
+
+				return prefix;
+			}
+		}
+
+		/// <summary>One ActorInfo per resolved node. An entry lives only as long as its node; a failed build is not stored.</summary>
+		internal ActorInfo Actor(ObjectCreator creator, string name, MiniYaml node)
+		{
+			lock (sync)
+			{
+				if (actors.TryGetValue(node, out var info))
+				{
+#if CAMEO_DEV_LOGGING
+					DevActorsShared++;
+#endif
+					return info;
+				}
+
+				info = new ActorInfo(creator, name, node);
+				actors.Add(node, info);
+#if CAMEO_DEV_LOGGING
+				DevActorsBuilt++;
+#endif
+				return info;
+			}
+		}
 	}
 
 	public sealed class MapPreview : IDisposable, IReadOnlyFileSystem
@@ -119,7 +208,43 @@ namespace OpenRA
 				return key == "world" || key == "player";
 			}
 
-			public void SetCustomRules(ModData modData, IReadOnlyFileSystem fileSystem, Dictionary<string, MiniYaml> yaml, MiniYamlNode[][] modDataRules)
+			// MAP-RULES-LOAD-01: the merge on the shared prefix of this scan. Null sends the caller to the old path, which also reports every error.
+			List<MiniYamlNode> MergeOnPass(MapRulesPass pass, MiniYamlNode[][] modDataRules, IReadOnlyFileSystem fileSystem,
+				IEnumerable<string> files, HashSet<string> stringPool)
+			{
+				try
+				{
+					var prefix = pass.Prefix(modDataRules, IsLoadableRuleDefinition);
+					if (prefix == null)
+						return null;
+
+#if CAMEO_DEV_LOGGING
+					var sourceStamp = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
+					var mapSources = files
+						.Select(s => MiniYaml.FromStream(fileSystem.Open(s), s, stringPool: stringPool).Where(IsLoadableRuleDefinition).ToList())
+						.ToList();
+					if (RuleDefinitions.Nodes.Length > 0)
+						mapSources.Add(RuleDefinitions.Nodes.Where(IsLoadableRuleDefinition).ToList());
+
+#if CAMEO_DEV_LOGGING
+					var mergeStamp = System.Diagnostics.Stopwatch.GetTimestamp();
+					pass.DevSourceTicks += mergeStamp - sourceStamp;
+#endif
+					var merged = MiniYaml.MergeOnto(prefix, mapSources);
+#if CAMEO_DEV_LOGGING
+					pass.DevMergeTicks += System.Diagnostics.Stopwatch.GetTimestamp() - mergeStamp;
+#endif
+					return merged;
+				}
+				catch (Exception)
+				{
+					return null;
+				}
+			}
+
+			public void SetCustomRules(ModData modData, IReadOnlyFileSystem fileSystem, Dictionary<string, MiniYaml> yaml, MiniYamlNode[][] modDataRules,
+				MapRulesPass rulesPass = null)
 			{
 				RuleDefinitions = LoadRuleSection(yaml, "Rules");
 				WeaponDefinitions = LoadRuleSection(yaml, "Weapons");
@@ -167,6 +292,38 @@ namespace OpenRA
 						}
 
 						var stringPool = new HashSet<string>(); // Reuse common strings in YAML
+
+						// MAP-RULES-LOAD-01: inside a map scan the mod-only part of the merge is shared; maps with the same resolved
+						// world or player node share one ActorInfo, as maps without custom rules share the default one.
+						if (rulesPass != null)
+						{
+#if CAMEO_DEV_LOGGING
+							rulesPass.DevRulesMaps++;
+#endif
+							var passNodes = MergeOnPass(rulesPass, modDataRules, fileSystem, files, stringPool);
+							if (passNodes != null)
+							{
+#if CAMEO_DEV_LOGGING
+								rulesPass.DevPassMaps++;
+								var actorStamp = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
+								var world = rulesPass.Actor(
+									modData.ObjectCreator,
+									"world",
+									passNodes.First(n => string.Equals(n.Key, "world", StringComparison.InvariantCultureIgnoreCase)).Value);
+								var player = rulesPass.Actor(
+									modData.ObjectCreator,
+									"player",
+									passNodes.First(n => string.Equals(n.Key, "player", StringComparison.InvariantCultureIgnoreCase)).Value);
+#if CAMEO_DEV_LOGGING
+								rulesPass.DevActorTicks += System.Diagnostics.Stopwatch.GetTimestamp() - actorStamp;
+#endif
+								WorldActorInfo = world;
+								PlayerActorInfo = player;
+								return;
+							}
+						}
+
 						var sources =
 							modDataRules.Select(x => x.Where(IsLoadableRuleDefinition).ToList())
 							.Concat(files.Select(s => MiniYaml.FromStream(fileSystem.Open(s), s, stringPool: stringPool).Where(IsLoadableRuleDefinition).ToList()));
@@ -350,9 +507,9 @@ namespace OpenRA
 		/// A new copy of the map package will be opened lazily when needed.
 		/// </summary>
 		public void UpdateFromMapWithoutOwningPackage(IReadOnlyPackage p, IReadOnlyPackage parent, MapClassification classification,
-			MapGridType? gridType = null, MiniYamlNode[][] modDataRules = null)
+			MapGridType? gridType = null, MiniYamlNode[][] modDataRules = null, MapRulesPass rulesPass = null)
 		{
-			UpdateFromMap(p, classification, gridType, modDataRules);
+			UpdateFromMap(p, classification, gridType, modDataRules, rulesPass);
 			parentPackage = parent;
 			package = null;
 		}
@@ -362,7 +519,7 @@ namespace OpenRA
 		/// The package remains in memory and must not be disposed.
 		/// </summary>
 		public void UpdateFromMap(IReadOnlyPackage p, MapClassification classification,
-			MapGridType? gridType = null, MiniYamlNode[][] modDataRules = null)
+			MapGridType? gridType = null, MiniYamlNode[][] modDataRules = null, MapRulesPass rulesPass = null)
 		{
 			Path = p.Name;
 			package = p;
@@ -459,7 +616,7 @@ namespace OpenRA
 #if CAMEO_DEV_LOGGING
 			var rulesStamp = LoadStageSampler.Stamp();
 #endif
-			newData.SetCustomRules(modData, this, yaml, modDataRules);
+			newData.SetCustomRules(modData, this, yaml, modDataRules, rulesPass);
 #if CAMEO_DEV_LOGGING
 			LoadStageSampler.MapTerm(LoadMapTerm.Rules, rulesStamp);
 #endif

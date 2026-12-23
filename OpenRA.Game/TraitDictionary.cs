@@ -124,6 +124,12 @@ namespace OpenRA
 				t.Value.RemoveActor(a.ActorID);
 		}
 
+		// LEAK_CUT_01: called once every actor of a disposed world is removed; drops the emptied containers.
+		public void Clear()
+		{
+			traits.Clear();
+		}
+
 		public void ApplyToActorsWithTrait<T>(Action<Actor, T> action)
 		{
 			InnerGet<T>().ApplyToAll(action);

@@ -168,6 +168,12 @@ namespace OpenRA
 			return player;
 		}
 
+		/// <summary>LEAK_CUT_01: drops the runtime players once the world is disposed. The saved player list stays.</summary>
+		internal void ReleaseRuntimePlayers()
+		{
+			playersByRuntime.Clear();
+		}
+
 		public string ResolvedPlayerName(Player player)
 		{
 			if (player.IsBot)

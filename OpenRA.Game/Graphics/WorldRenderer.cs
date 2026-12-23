@@ -479,6 +479,15 @@ namespace OpenRA.Graphics
 			World.Dispose();
 
 			palette.Dispose();
+
+			// LEAK_CUT_01: a renderer that is still referenced must not keep actors or renderables alive.
+			onScreenActors.Clear();
+			preparedRenderables.Clear();
+			preparedOverlayRenderables.Clear();
+			preparedAnnotationRenderables.Clear();
+			renderablesBuffer.Clear();
+			renderablesKeysBuffer = [];
+			PaletteInvalidated = null;
 		}
 	}
 }

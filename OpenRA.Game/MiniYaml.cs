@@ -434,8 +434,184 @@ namespace OpenRA
 			return result as List<MiniYamlNode> ?? result.ToList();
 		}
 
+		/// <summary>
+		/// MAP-RULES-LOAD-01: the part of a merge that depends only on a fixed list of leading sources (the mod rules).
+		/// It is computed once and reused for every list of trailing sources (one map each) by <see cref="MergeOnto"/>.
+		/// The owner drops it when its pass ends; nothing here is static.
+		/// </summary>
+		public sealed class MergePrefix
+		{
+			internal sealed class Entry
+			{
+				/// <summary>The unresolved value of the key in the prefix tree.</summary>
+				public MiniYaml Source;
+
+				/// <summary>Every parent name the resolve asked the tree for, found or not.</summary>
+				public string[] Lookups;
+
+				/// <summary>The resolved value, or null when resolving the key failed.</summary>
+				public MiniYaml Result;
+			}
+
+			internal readonly Lock Sync = new();
+			internal readonly IReadOnlyCollection<MiniYamlNode> Nodes;
+			internal readonly Dictionary<string, MiniYaml> Tree;
+			internal Dictionary<string, Entry> Memo;
+
+			/// <summary>Top-level keys whose resolved value was taken from the prefix (a count for the DEV timer).</summary>
+			public long KeysReused;
+
+			/// <summary>Top-level keys that were resolved again for one list of trailing sources (a count for the DEV timer).</summary>
+			public long KeysResolved;
+
+			internal MergePrefix(IReadOnlyCollection<MiniYamlNode> nodes, Dictionary<string, MiniYaml> tree)
+			{
+				Nodes = nodes;
+				Tree = tree;
+			}
+		}
+
+		// Merge treats a top-level removal or Inherits key in its last step; the per-key path below does not, so it steps aside for them.
+		static bool IsPlainTopLevelKey(string key)
+		{
+			return key != "Inherits" && !key.StartsWith("Inherits@", StringComparison.Ordinal) && !key.StartsWith('-');
+		}
+
+		/// <summary>
+		/// MAP-RULES-LOAD-01: the partial merge of the leading sources, as the first steps of <see cref="Merge"/> do it.
+		/// Returns null when there is no source or a top-level key needs the last step of Merge; the caller then uses Merge.
+		/// Throws what Merge would throw for these sources.
+		/// </summary>
+		public static MergePrefix CreateMergePrefix(IEnumerable<IEnumerable<MiniYamlNode>> sources)
+		{
+			var parts = sources
+				.Where(s => s != null)
+				.Select(s => s as IReadOnlyCollection<MiniYamlNode> ?? s.ToList())
+				.Select(MergeSelfPartial)
+				.ToList();
+			if (parts.Count == 0)
+				return null;
+
+			var nodes = parts.Aggregate((a, b) => MergePartial(a, b));
+			var tree = nodes.Where(n => n.Key != null).ToDictionary(n => n.Key, n => n.Value);
+			foreach (var key in tree.Keys)
+				if (!IsPlainTopLevelKey(key))
+					return null;
+
+			return new MergePrefix(nodes, tree);
+		}
+
+		/// <summary>
+		/// MAP-RULES-LOAD-01: the result of Merge(leading sources + <paramref name="sources"/>), with the leading part taken from
+		/// <paramref name="prefix"/>. A top-level key is resolved again only when its own value, or the value of a parent it asked for,
+		/// differs from the prefix. Returns null when the caller must use Merge instead (a key Merge would fail on, or a top-level
+		/// removal or Inherits key); an exception means the same. The node list has the order of Merge.
+		/// </summary>
+		public static List<MiniYamlNode> MergeOnto(MergePrefix prefix, IEnumerable<IEnumerable<MiniYamlNode>> sources)
+		{
+			lock (prefix.Sync)
+			{
+				// The same left fold as in Merge, continued from the stored partial merge. MergePartial never changes its first argument.
+				var nodes = sources
+					.Where(s => s != null)
+					.Select(s => s as IReadOnlyCollection<MiniYamlNode> ?? s.ToList())
+					.Select(MergeSelfPartial)
+					.Aggregate(prefix.Nodes, (a, b) => MergePartial(a, b));
+
+				var same = ReferenceEquals(nodes, prefix.Nodes);
+				var tree = prefix.Tree;
+				if (!same)
+				{
+					tree = nodes.Where(n => n.Key != null).ToDictionary(n => n.Key, n => n.Value);
+					foreach (var key in tree.Keys)
+						if (!IsPlainTopLevelKey(key))
+							return null;
+				}
+
+				prefix.Memo ??= BuildMemo(prefix.Tree);
+
+				var ret = new List<MiniYamlNode>(tree.Count);
+				foreach (var kv in tree)
+				{
+					MiniYaml value;
+					if (prefix.Memo.TryGetValue(kv.Key, out var entry) && ReferenceEquals(entry.Source, kv.Value) &&
+						(same || SameEntries(entry.Lookups, tree, prefix.Tree)))
+					{
+						// The key fails for the mod alone and nothing it reads has changed: Merge fails too.
+						if (entry.Result == null)
+							return null;
+
+						value = entry.Result;
+						prefix.KeysReused++;
+					}
+					else
+					{
+						value = ResolveTopLevel(kv.Key, kv.Value, tree, null);
+						prefix.KeysResolved++;
+					}
+
+					ret.Add(new MiniYamlNode(kv.Key, value));
+				}
+
+				return ret;
+			}
+		}
+
+		static Dictionary<string, MergePrefix.Entry> BuildMemo(Dictionary<string, MiniYaml> tree)
+		{
+			var memo = new Dictionary<string, MergePrefix.Entry>(tree.Count);
+			var lookups = new HashSet<string>();
+			foreach (var kv in tree)
+			{
+				lookups.Clear();
+				MiniYaml result;
+				try
+				{
+					result = ResolveTopLevel(kv.Key, kv.Value, tree, lookups);
+				}
+				catch (Exception)
+				{
+					// Kept as a failed entry: a caller that reaches it unchanged is sent to Merge, which throws the real error.
+					result = null;
+				}
+
+				memo.Add(kv.Key, new MergePrefix.Entry { Source = kv.Value, Lookups = lookups.ToArray(), Result = result });
+			}
+
+			return memo;
+		}
+
+		static bool SameEntries(string[] keys, Dictionary<string, MiniYaml> a, Dictionary<string, MiniYaml> b)
+		{
+			foreach (var key in keys)
+			{
+				if (key == null)
+					continue;
+
+				a.TryGetValue(key, out var inA);
+				b.TryGetValue(key, out var inB);
+				if (!ReferenceEquals(inA, inB))
+					return false;
+			}
+
+			return true;
+		}
+
+		// What Merge does for one plain top-level key: the resolve of its first loop, then the pass of its last step over the resolved node.
+		static MiniYaml ResolveTopLevel(string key, MiniYaml value, Dictionary<string, MiniYaml> tree, HashSet<string> lookups)
+		{
+			var inherited = ImmutableDictionary<string, MiniYamlNode.SourceLocation>.Empty.Add(key, default);
+			var children = ResolveInherits(value, tree, inherited, lookups);
+			var merged = MergePartial(null, new MiniYaml(value.Value, children));
+			var nodes = ResolveInherits(merged, tree, ImmutableDictionary<string, MiniYamlNode.SourceLocation>.Empty, lookups);
+			if (!merged.Nodes.SequenceEqual(nodes))
+				merged = merged.WithNodes(nodes);
+
+			return merged;
+		}
+
 		static void MergeIntoResolved(MiniYamlNode overrideNode, List<MiniYamlNode> existingNodes, HashSet<string> existingNodeKeys,
-			Dictionary<string, MiniYaml> tree, ImmutableDictionary<string, MiniYamlNode.SourceLocation> inherited)
+			Dictionary<string, MiniYaml> tree, ImmutableDictionary<string, MiniYamlNode.SourceLocation> inherited, HashSet<string> lookups = null)
 		{
 			var existingNodeIndex = -1;
 			MiniYamlNode existingNode = null;
@@ -446,7 +622,7 @@ namespace OpenRA
 			}
 
 			var value = MergePartial(existingNode?.Value, overrideNode.Value);
-			var nodes = ResolveInherits(value, tree, inherited);
+			var nodes = ResolveInherits(value, tree, inherited, lookups);
 			if (!value.Nodes.SequenceEqual(nodes))
 				value = value.WithNodes(nodes);
 
@@ -457,7 +633,7 @@ namespace OpenRA
 		}
 
 		static IReadOnlyCollection<MiniYamlNode> ResolveInherits(
-			MiniYaml node, Dictionary<string, MiniYaml> tree, ImmutableDictionary<string, MiniYamlNode.SourceLocation> inherited)
+			MiniYaml node, Dictionary<string, MiniYaml> tree, ImmutableDictionary<string, MiniYamlNode.SourceLocation> inherited, HashSet<string> lookups = null)
 		{
 			if (node.Nodes.Length == 0)
 				return node.Nodes;
@@ -469,6 +645,8 @@ namespace OpenRA
 			{
 				if (n.Key == "Inherits" || n.Key.StartsWith("Inherits@", StringComparison.Ordinal))
 				{
+					// MAP-RULES-LOAD-01: the names asked for decide whether a stored result may be reused (found or not).
+					lookups?.Add(n.Value.Value);
 					if (!tree.TryGetValue(n.Value.Value, out var parent))
 						throw new YamlException(
 							$"{n.Location}: Parent type `{n.Value.Value}` not found");
@@ -483,8 +661,8 @@ namespace OpenRA
 							$"{n.Location}: Parent type `{n.Value.Value}` was already inherited by this yaml tree at {inherited[n.Value.Value]} (note: may be from a derived tree)");
 					}
 
-					foreach (var r in ResolveInherits(parent, tree, inherited))
-						MergeIntoResolved(r, resolved, resolvedKeys, tree, inherited);
+					foreach (var r in ResolveInherits(parent, tree, inherited, lookups))
+						MergeIntoResolved(r, resolved, resolvedKeys, tree, inherited, lookups);
 				}
 				else if (n.Key.StartsWith('-'))
 				{
@@ -494,7 +672,7 @@ namespace OpenRA
 					resolvedKeys.Remove(removed);
 				}
 				else
-					MergeIntoResolved(n, resolved, resolvedKeys, tree, inherited);
+					MergeIntoResolved(n, resolved, resolvedKeys, tree, inherited, lookups);
 			}
 
 			return resolved;

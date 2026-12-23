@@ -133,10 +133,16 @@ namespace OpenRA
 
 			// PERF: Load the mod YAML once outside the loop, and reuse it when resolving each maps custom YAML.
 			var modDataRules = modData.GetRulesYaml();
+
+			// MAP-RULES-LOAD-01: the mod-only part of the custom rules merge is computed once for this scan. A local: gone when the scan ends.
+			var rulesPass = new MapRulesPass();
 			foreach (var kv in MapLocations)
 				foreach (var map in kv.Key.Contents)
-					LoadMapInternal(map, kv.Key, kv.Value, null, gridType, modDataRules, mapIndex);
+					LoadMapInternal(map, kv.Key, kv.Value, null, gridType, modDataRules, mapIndex, rulesPass);
 
+#if CAMEO_DEV_LOGGING
+			Log.Write("debug", rulesPass.DevSummary());
+#endif
 			runtimeIndex = mapIndex;
 			mapIndex.Save(MapIndex.PathFor(manifest.Id), msg => Log.Write("debug", msg));
 			Log.Write("debug", $"Map index: {mapIndex.Hits} maps from the index, {mapIndex.Misses} hashed (discarded file: {mapIndex.Discarded})");
@@ -151,7 +157,7 @@ namespace OpenRA
 		}
 
 		void LoadMapInternal(string map, IReadOnlyPackage package, MapClassification classification, string oldMap,
-			MapGridType? gridType = null, MiniYamlNode[][] modDataRules = null, MapIndex index = null)
+			MapGridType? gridType = null, MiniYamlNode[][] modDataRules = null, MapIndex index = null, MapRulesPass rulesPass = null)
 		{
 			IReadOnlyPackage mapPackage = null;
 			try
@@ -173,7 +179,7 @@ namespace OpenRA
 						LoadStageSampler.MapUid(uid);
 						var updateStamp = LoadStageSampler.Stamp();
 #endif
-						previews[uid].UpdateFromMapWithoutOwningPackage(mapPackage, package, classification, gridType, modDataRules);
+						previews[uid].UpdateFromMapWithoutOwningPackage(mapPackage, package, classification, gridType, modDataRules, rulesPass);
 #if CAMEO_DEV_LOGGING
 						LoadStageSampler.MapTerm(LoadMapTerm.Update, updateStamp);
 #endif
