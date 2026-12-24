@@ -304,14 +304,24 @@ namespace OpenRA.Mods.Common.Traits
 
 		/// <summary>Find the closest viable <see cref="IDockHost"/>.</summary>
 		/// <remarks>If <paramref name="type"/> is not set, scans all clients. Does not check if <see cref="DockClientManager"/> is enabled.</remarks>
-		public TraitPair<IDockHost>? ClosestDock(IDockHost ignore, BitSet<DockType> type = default, bool forceEnter = false, bool ignoreOccupancy = false)
+		public TraitPair<IDockHost>? ClosestDock(IDockHost ignore, BitSet<DockType> type = default, bool forceEnter = false, bool ignoreOccupancy = false) =>
+			ClosestDockWithPolicy(ignore, true, type, forceEnter, ignoreOccupancy);
+
+		internal TraitPair<IDockHost>? ClosestDockWithPolicy(IDockHost ignore, bool allowClosedFallback,
+			BitSet<DockType> type = default, bool forceEnter = false, bool ignoreOccupancy = false)
 		{
 			var clients = type.IsEmpty ? dockClients : AvailableDockClients(type, forceEnter);
-			return self.World.ActorsWithTrait<IDockHost>()
+			var hosts = self.World.ActorsWithTrait<IDockHost>()
 				.Where(host =>
 					host.Trait != ignore &&
-					clients.Any(client => client.CanDockAt(host.Actor, host.Trait, forceEnter, ignoreOccupancy)))
+					clients.Any(client => client.CanDockAt(host.Actor, host.Trait, forceEnter, ignoreOccupancy)));
+			var policy = self.TraitOrDefault<Harvester>()?.HarvestRegionPolicy(self);
+			if (policy == null)
+				return allowClosedFallback ? hosts.ClosestDock(self, this) : null;
+
+			var allowed = hosts.Where(host => policy.AllowsDock(self, self.World.Map.CellContaining(host.Trait.DockPosition)))
 				.ClosestDock(self, this);
+			return allowed ?? (allowClosedFallback ? hosts.ClosestDock(self, this) : null);
 		}
 
 		/// <summary>Get viable <see cref="IDockHost"/>'s on the <paramref name="target"/>.</summary>

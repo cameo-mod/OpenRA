@@ -17,5 +17,6 @@ namespace OpenRA.Mods.Common.Traits
 		int Revision { get; }
 		bool ActiveFor(Actor harvester);
 		bool Allows(Actor harvester, CPos cell);
+		bool AllowsDock(Actor harvester, CPos cell) => true;
 	}
 }

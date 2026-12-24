@@ -87,6 +87,20 @@ namespace OpenRA.Mods.Common.Activities
 #if CAMEO_DEV_LOGGING
 			DeliveryLogPhase = HarvesterDeliveryPhase.None;
 #endif
+			var harvester = self.TraitOrDefault<Harvester>();
+			var policy = harvester?.HarvestRegionPolicy(self);
+			if (dockHost is { IsEnabledAndInWorld: true } && policy != null)
+			{
+				var dockCell = self.World.Map.CellContaining(dockHost.DockPosition);
+				if (self.Location != dockCell && !policy.AllowsDock(self, dockCell)
+					&& dockClient.ClosestDockWithPolicy(dockHost, allowClosedFallback: false, forceEnter: forceEnter, ignoreOccupancy: ignoreOccupancy) is { } alternate)
+				{
+					dockClient.UnreserveHost();
+					dockHost = alternate.Trait;
+					dockHostActor = alternate.Actor;
+				}
+			}
+
 			// Find the nearest DockHost if not explicitly ordered to a specific dock.
 			if (dockHost == null || !dockHost.IsEnabledAndInWorld)
 			{
