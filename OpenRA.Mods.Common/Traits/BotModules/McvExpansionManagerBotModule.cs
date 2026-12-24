@@ -133,12 +133,15 @@ namespace OpenRA.Mods.Common.Traits
 		}
 	}
 
-	public class McvExpansionManagerBotModule :
+	public partial class McvExpansionManagerBotModule :
 		ConditionalTrait<McvExpansionManagerBotModuleInfo>,
 		IBotTick,
 		IBotRespondToAttack,
 		IBotBaseExpansion,
 		INotifyActorDisposing
+#if CAMEO_DEV_LOGGING
+		, IBotDevSpans
+#endif
 	{
 		// When ExpansionModeAutoSwitch is true, if the AI fails to find a deploy spot enough time even in CheckBase mode
 		// NegativeMaxFailedAttempts is applied to make AI switch bettween modes more frequently until a successful attempt
@@ -173,6 +176,12 @@ namespace OpenRA.Mods.Common.Traits
 
 		// Reused snapshot of the issuedPlans keys for the per-tick revoke pass (no allocation per tick).
 		readonly List<Actor> revokeSnapshot = [];
+
+#if CAMEO_DEV_LOGGING
+		// M6_TIME_SPANS_01 (DEV only, record only): see BotDevSpans.
+		readonly BotDevSpans devSpans = new();
+		BotDevSpans IBotDevSpans.DevSpans => devSpans;
+#endif
 
 		PathFinder pathfinder;
 		ResourceMapBotModule resourceMapModule;
@@ -682,8 +691,16 @@ namespace OpenRA.Mods.Common.Traits
 
 		void IBotTick.BotTick(IBot bot)
 		{
+#if CAMEO_DEV_LOGGING
+			devSpans.Begin();
+#endif
 			TickConyardRelocationTimeouts();
+			TickYardLossRecovery(bot);
 			RevokeOpenPlans(bot);
+			TickBoundYardOrders(bot);
+#if CAMEO_DEV_LOGGING
+			devSpans.End("span_plans_us");
+#endif
 
 			attackrespondcooldown--;
 
@@ -695,11 +712,17 @@ namespace OpenRA.Mods.Common.Traits
 
 				DeployMcvs(bot, false);
 				firstTick = false;
+#if CAMEO_DEV_LOGGING
+				devSpans.End("span_first_us");
+#endif
 			}
 
 			if (--scanInterval <= 0)
 			{
 				CleanActiveMcvs();
+#if CAMEO_DEV_LOGGING
+				devSpans.End("span_clean_us");
+#endif
 
 				scanInterval = Info.ScanForNewMcvInterval;
 				DeployMcvs(bot, true);
@@ -709,17 +732,31 @@ namespace OpenRA.Mods.Common.Traits
 			{
 				buildMCVInterval = Info.BuildMcvInterval;
 				BuildMCV(bot);
+#if CAMEO_DEV_LOGGING
+				devSpans.End("span_build_us");
+#endif
 			}
 
 			if (exactConyardRelocationInterval > 0 && --exactConyardRelocationInterval <= 0)
+			{
 				RelocateRequiredConyard(bot);
+#if CAMEO_DEV_LOGGING
+				devSpans.End("span_relocate_us");
+#endif
+			}
 
 			if (moveConyardInterval > 0 && --moveConyardInterval <= 0)
 			{
 				CleanActiveMcvs();
+#if CAMEO_DEV_LOGGING
+				devSpans.End("span_clean_us");
+#endif
 
 				moveConyardInterval = Info.MoveConyardTick;
 				UnDeployConyard(bot);
+#if CAMEO_DEV_LOGGING
+				devSpans.End("span_undeploy_us");
+#endif
 			}
 		}
 
@@ -839,7 +876,13 @@ namespace OpenRA.Mods.Common.Traits
 				.Where(a => a.Owner == player && a.IsIdle && Info.McvTypes.Contains(a.Info.Name));
 
 			foreach (var mcv in newMCVs)
-				DeployMcv(bot, mcv, chooseLocation);
+			{
+				if (!ReferenceEquals(mcv, yardLossSubject) && !yardOrders.ContainsKey(mcv) && !YardRescanHeld(mcv))
+					DeployMcv(bot, mcv, chooseLocation);
+#if CAMEO_DEV_LOGGING
+				devSpans.End("span_deploy_us");
+#endif
+			}
 		}
 
 		void UnDeployConyard(IBot bot)
@@ -1003,8 +1046,21 @@ namespace OpenRA.Mods.Common.Traits
 				// An MCV that is idle again with a plan still open did not finish it: close that plan before asking again.
 				CloseOpenPlan(mcv, BotMcvPlanOutcome.Abandoned);
 
+#if CAMEO_DEV_LOGGING
+				devSpans.End("span_deploy_us");
+#endif
 				var plan = AskSiteProviders(mcv, out var provider);
+#if CAMEO_DEV_LOGGING
+				devSpans.End("span_ask_us");
+#endif
 				var effects = McvPlanRouter.Route(plan.Kind, false);
+				var yardSafety = YardSafety(mcv);
+				var field = plan.RecoveryFieldCentre ?? (plan.Kind == BotMcvPlanKind.FieldSite ? plan.Cell : null);
+				if (yardSafety != null && field.HasValue && yardSafety.YardFieldBlocked(mcv, field.Value))
+				{
+					RejectPlan(mcv, plan, provider, BotMcvPlanRejection.IllegalCell);
+					return;
+				}
 				if (effects.Action == McvPlanAction.RetreatMove)
 				{
 					QueueRetreat(bot, mcv, plan, provider);
@@ -1014,7 +1070,12 @@ namespace OpenRA.Mods.Common.Traits
 				if (effects.Action == McvPlanAction.DeployAtCell)
 				{
 					if (QueueDeployAtCell(bot, mcv, plan, provider, effects, actorInfo, bi, transformsInfo.Offset))
-						QueueDeployTransform(bot, mcv, plan.Cell.Value);
+					{
+						if (yardSafety != null)
+							BeginYardOrder(mcv, yardSafety, plan.Cell.Value, field, "exact_plan");
+						else
+							QueueDeployTransform(bot, mcv, plan.Cell.Value);
+					}
 
 					return;
 				}
@@ -1043,6 +1104,13 @@ namespace OpenRA.Mods.Common.Traits
 					return;
 				}
 
+				field ??= resLoc;
+				if (yardSafety != null && field.HasValue && yardSafety.YardFieldBlocked(mcv, field.Value))
+				{
+					RejectPlan(mcv, plan, provider, BotMcvPlanRejection.IllegalCell);
+					return;
+				}
+
 				activeMCVs[mcv] = checkloc;
 				if (resLoc != null)
 				{
@@ -1056,6 +1124,12 @@ namespace OpenRA.Mods.Common.Traits
 				{
 					issuedPlans[mcv] = (provider, plan);
 					SendReceipt(provider, mcv, plan, BotMcvPlanOutcome.Ordered, BotMcvPlanRejection.None, null);
+				}
+
+				if (yardSafety != null)
+				{
+					BeginYardOrder(mcv, yardSafety, desiredLocation.Value, field, "field_plan");
+					return;
 				}
 			}
 			else
@@ -1072,7 +1146,11 @@ namespace OpenRA.Mods.Common.Traits
 		void QueueDeployTransform(IBot bot, Actor mcv, CPos desiredLocation)
 		{
 			bot.QueueOrder(new Order("DeployTransform", mcv, true));
+			NoteYardDeployPosition(desiredLocation);
+		}
 
+		void NoteYardDeployPosition(CPos desiredLocation)
+		{
 			// When we don't have a construction yard, we notify the new location to other traits for defence,
 			// If not, we only notify sometimes, because we are not sure if mcv can successfully deploy at the desired location.
 			// TODO: This could be addressed via INotifyTransform.
@@ -1361,10 +1439,12 @@ namespace OpenRA.Mods.Common.Traits
 				if (siteProviders == null || provider < 0 || provider >= siteProviders.Length)
 					continue;
 
-				if (!siteProviders[provider].McvPlanRevoked(mcv))
+				if ((yardOrders.TryGetValue(mcv, out var bound) && (bound.DeployTick >= 0 || bound.Issuer == YardLossIssuer))
+					|| !siteProviders[provider].McvPlanRevoked(mcv))
 					continue;
 
 				bot.QueueOrder(new Order("Stop", mcv, false));
+				EndYardOrder(mcv, "revoked");
 				CloseOpenPlan(mcv, BotMcvPlanOutcome.Revoked);
 				activeMCVs.Remove(mcv);
 				scanInterval = Math.Min(scanInterval, Info.RevokeRescanTicks);
@@ -1414,11 +1494,17 @@ namespace OpenRA.Mods.Common.Traits
 
 		void IBotRespondToAttack.RespondToAttack(IBot bot, Actor self, AttackInfo e)
 		{
+			if (AnswerYardLossDamage(bot, self))
+				return;
+
 			if (attackrespondcooldown <= 0 && Info.McvTypes.Contains(self.Info.Name))
 			{
 				attackrespondcooldown = 20;
+				if (ReferenceEquals(self, yardLossSubject))
+					CloseYardLossDecision();
 
-				DeployMcv(bot, self, false);
+				if (!TryYardDamageOrder(bot, self))
+					DeployMcv(bot, self, false);
 
 				if (AIUtils.CountActorByCommonName(constructionYards) == 0)
 				{

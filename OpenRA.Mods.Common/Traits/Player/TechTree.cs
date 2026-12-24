@@ -46,6 +46,8 @@ namespace OpenRA.Mods.Common.Traits
 				Update();
 		}
 
+		// JIT-WARM-02: compiled fully at its first call (the first player actors), so its loop is not compiled again during play.
+		[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
 		public void Update()
 		{
 			ownedVisit.Invalidate();

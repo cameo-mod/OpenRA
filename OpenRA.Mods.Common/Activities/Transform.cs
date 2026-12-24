@@ -23,6 +23,8 @@ namespace OpenRA.Mods.Common.Activities
 	{
 		public readonly string ToActor;
 		public CVec Offset = CVec.Zero;
+		internal CPos? RequiredDeployCell;
+		internal bool NativeYardRedeploy;
 		public WAngle? Facing = null;
 		public ImmutableArray<string> Sounds = [];
 		public string Notification = null;
@@ -56,7 +58,7 @@ namespace OpenRA.Mods.Common.Activities
 
 			// Prevent deployment in bogus locations
 			var transforms = self.TraitOrDefault<Transforms>();
-			if (transforms != null && !transforms.CanDeploy())
+			if ((RequiredDeployCell.HasValue && self.Location != RequiredDeployCell.Value) || (transforms != null && !transforms.CanDeploy()))
 				return true;
 
 			foreach (var nt in self.TraitsImplementing<INotifyTransform>())
@@ -93,7 +95,7 @@ namespace OpenRA.Mods.Common.Activities
 					return;
 
 				// Prevent deployment in bogus locations
-				if (transforms != null && !transforms.CanDeploy())
+				if ((RequiredDeployCell.HasValue && self.Location != RequiredDeployCell.Value) || (transforms != null && !transforms.CanDeploy()))
 				{
 					if (!SkipMakeAnims && makeAnimation != null)
 						makeAnimation.Forward(self, () => { IsInterruptible = true; Cancel(self, true); });
@@ -189,7 +191,10 @@ namespace OpenRA.Mods.Common.Activities
 
 		public Order IssueOrderForTransformedActor(Actor newActor)
 		{
-			return new Order(orderString, newActor, target, true);
+			return new Order(orderString, newActor, target, true)
+			{
+				TargetString = orderString == "DeployTransform" ? "native_yard_redeploy" : null
+			};
 		}
 
 		public override IEnumerable<TargetLineNode> TargetLineNodes(Actor self)

@@ -37,11 +37,17 @@ namespace OpenRA.Graphics
 
 		public IRenderable[] Render(Actor self, PaletteReference pal)
 		{
+			var (shadow, image) = RenderPair(self, pal);
+			return shadow == null ? [image] : [shadow, image];
+		}
+
+		public (IRenderable Shadow, IRenderable Image) RenderPair(Actor self, PaletteReference pal)
+		{
 			var center = self.CenterPosition;
 			var offset = OffsetFunc?.Invoke() ?? WVec.Zero;
 
 			var z = ZOffset?.Invoke(center + offset) ?? 0;
-			return Animation.Render(center, offset, z, pal);
+			return Animation.RenderPair(center, offset, z, pal);
 		}
 
 		public Rectangle ScreenBounds(Actor self, WorldRenderer wr)

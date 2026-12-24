@@ -13,6 +13,7 @@ using System;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using OpenRA.Graphics;
 using OpenRA.Support;
 using OpenRA.Traits;
@@ -368,6 +369,70 @@ namespace OpenRA.Mods.Common.Traits
 			SeedFromExploredOption();
 		}
 
+		// Geometry only. This can run at world load before observation and region refreshes start.
+		static readonly ConditionalWeakTable<Map, Dictionary<int, CellLayer<int>>> HarvestRegionIndexes = new();
+		CellLayer<int> harvestRegionIndex;
+
+		(int Columns, int Rows, int U, int V) ResourceGridLayout(Map map)
+		{
+			var width = map.Bounds.Width;
+			var height = map.Bounds.Height;
+			var columns = (width + indiceSideLength - 1) / indiceSideLength;
+			var rows = (height + indiceSideLength - 1) / indiceSideLength;
+			return (columns, rows, map.Bounds.X - ((columns * indiceSideLength - width) >> 1),
+				map.Bounds.Y - ((rows * indiceSideLength - height) >> 1));
+		}
+
+		CPos RegionCentre(Map map, (int Columns, int Rows, int U, int V) layout, int index) =>
+			new MPos(layout.U + index % layout.Columns * indiceSideLength + (indiceSideLength >> 1),
+				layout.V + index / layout.Columns * indiceSideLength + (indiceSideLength >> 1)).ToCPos(map);
+
+		public void PrepareHarvestRegionIndex()
+		{
+			var map = world.Map;
+			var indexes = HarvestRegionIndexes.GetValue(map, _ => new Dictionary<int, CellLayer<int>>());
+			lock (indexes)
+			{
+				if (indexes.TryGetValue(indiceSideLength, out harvestRegionIndex))
+					return;
+
+				var layout = ResourceGridLayout(map);
+				var centres = Exts.MakeArray(layout.Columns * layout.Rows, i => RegionCentre(map, layout, i));
+				var index = new CellLayer<int>(map);
+				foreach (var cell in map.AllCells)
+				{
+					var best = -1;
+					var distance = int.MaxValue;
+					for (var i = 0; i < centres.Length; i++)
+					{
+						var candidate = (centres[i] - cell).LengthSquared;
+						if (candidate < distance)
+						{
+							distance = candidate;
+							best = i;
+						}
+					}
+
+					index[cell] = best;
+				}
+
+				indexes.Add(indiceSideLength, index);
+				harvestRegionIndex = index;
+			}
+		}
+
+		public int HarvestRegionCount
+		{
+			get
+			{
+				var layout = ResourceGridLayout(world.Map);
+				return layout.Columns * layout.Rows;
+			}
+		}
+
+		public int HarvestRegionAt(CPos cell) =>
+			harvestRegionIndex != null && world.Map.AllCells.Contains(cell) ? harvestRegionIndex[cell] : -1;
+
 		// The one place the observation memory is allocated (at load for a seeded game, else when the grid is built).
 		void EnsureMemory()
 		{
@@ -384,25 +449,13 @@ namespace OpenRA.Mods.Common.Traits
 				if (resourceMapIndices == null && resourceLayer != null)
 				{
 					var map = world.Map;
-					var actualMapWidth = map.Bounds.Width;
-					var actualMapHeight = map.Bounds.Height;
-					var xoffset = map.Bounds.X;
-					var yoffset = map.Bounds.Y;
-
-					resourceMapIndicesColumnCount = (actualMapWidth + indiceSideLength - 1) / indiceSideLength;
-					resourceMapIndicesRowCount = (actualMapHeight + indiceSideLength - 1) / indiceSideLength;
-
-					var overallIndiceWidth = resourceMapIndicesColumnCount * indiceSideLength;
-					var overallIndiceHeight = resourceMapIndicesRowCount * indiceSideLength;
-
-					xoffset -= (overallIndiceWidth - actualMapWidth) >> 1;
-					yoffset -= (overallIndiceHeight - actualMapHeight) >> 1;
-
-					resourceMapIndices = Exts.MakeArray(resourceMapIndicesColumnCount * resourceMapIndicesRowCount,
-						i => new ResourceIndice(new int2(i % resourceMapIndicesColumnCount, i / resourceMapIndicesColumnCount),
-						new MPos(
-						xoffset + i % resourceMapIndicesColumnCount * indiceSideLength + (indiceSideLength >> 1),
-						yoffset + i / resourceMapIndicesColumnCount * indiceSideLength + (indiceSideLength >> 1)).ToCPos(map)));
+					var layout = ResourceGridLayout(map);
+					resourceMapIndicesColumnCount = layout.Columns;
+					resourceMapIndicesRowCount = layout.Rows;
+					var xoffset = layout.U;
+					var yoffset = layout.V;
+					resourceMapIndices = Exts.MakeArray(layout.Columns * layout.Rows,
+						i => new ResourceIndice(new int2(i % layout.Columns, i / layout.Columns), RegionCentre(map, layout, i)));
 
 					// A new grid is a new generation: readers that cached something derived from the grid shape re-read it.
 					generation++;

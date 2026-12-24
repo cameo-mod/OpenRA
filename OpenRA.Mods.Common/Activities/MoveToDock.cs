@@ -31,6 +31,10 @@ namespace OpenRA.Mods.Common.Activities
 
 		bool dockingCancelled;
 
+#if CAMEO_DEV_LOGGING
+		internal HarvesterDeliveryPhase DeliveryLogPhase { get; private set; }
+#endif
+
 		public MoveToDock(Actor self, Actor dockHostActor = null, IDockHost dockHost = null,
 			bool forceEnter = false, bool ignoreOccupancy = false, Color? dockLineColor = null)
 		{
@@ -80,6 +84,9 @@ namespace OpenRA.Mods.Common.Activities
 				return true;
 			}
 
+#if CAMEO_DEV_LOGGING
+			DeliveryLogPhase = HarvesterDeliveryPhase.None;
+#endif
 			// Find the nearest DockHost if not explicitly ordered to a specific dock.
 			if (dockHost == null || !dockHost.IsEnabledAndInWorld)
 			{
@@ -108,6 +115,9 @@ namespace OpenRA.Mods.Common.Activities
 			{
 				if (dockHost.QueueMoveActivity(this, dockHostActor, self, dockClient, moveCooldownHelper))
 				{
+#if CAMEO_DEV_LOGGING
+					DeliveryLogPhase = HarvesterDeliveryPhase.ReturnWalk;
+#endif
 					foreach (var ndcm in notifyDockClientMoving)
 						ndcm.MovingToDock(self, dockHostActor, dockHost, forceEnter);
 
@@ -122,6 +132,9 @@ namespace OpenRA.Mods.Common.Activities
 				foreach (var ndcm in notifyDockClientMoving)
 					ndcm.MovementCancelled(self);
 
+#if CAMEO_DEV_LOGGING
+				DeliveryLogPhase = HarvesterDeliveryPhase.DockQueue;
+#endif
 				// The dock explicitly chosen by the user is currently occupied. Wait and check again.
 				QueueChild(new Wait(dockClient.Info.SearchForDockDelay));
 				return false;

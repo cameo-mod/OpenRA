@@ -882,6 +882,34 @@ namespace OpenRA.Mods.Common.Traits
 		bool McvPlanRevoked(Actor mcv) => false;
 	}
 
+	/// <summary>Host-only safety checks for bot expansion orders. Synced transforms read only their order target.</summary>
+	public interface IBotYardSiteSafetyProvider
+	{
+		bool BoundsYardDeployment(Actor mcv);
+		bool YardFieldBlocked(Actor mcv, CPos field);
+		bool YardArrivalAllowed(Actor mcv, CPos planned, CPos? field, CPos actual, out bool covered);
+		bool YardDamageCovered(Actor mcv);
+		bool YardAtHome(Actor mcv);
+		bool YardHomeThreatened(Actor mcv);
+		bool TryYardHomeExit(Actor mcv, out CPos cell, out ImmutableArray<CPos> via);
+		bool TryYardRetreat(Actor mcv, out CPos home, out ImmutableArray<CPos> via);
+		void NoteYardArrivalFailure(Actor mcv, CPos field);
+		void NoteYardDeployment(Actor mcv, int serial, string phase, string issuer, CPos planned, CPos actual, CPos? field, string route, string cover);
+	}
+
+	public enum McvYardLossSite { Searching, Found, None }
+
+	/// <summary>Bot-only site and path proof after a construction yard is lost.</summary>
+	public interface IBotMcvYardLossProvider : IBotYardSiteSafetyProvider
+	{
+		bool YardLossRecoveryEnabled { get; }
+		bool TakeYardLossMcv(Actor mcv);
+		bool YardLossCellSafe(Actor mcv, CPos cell);
+		bool YardLossDestinationSafe(CPos cell);
+		bool YardLossPathSafe(Actor mcv, CPos cell, IReadOnlyList<CPos> reversePath);
+		McvYardLossSite FindYardLossSite(Actor mcv, CPos origin, bool ownCellLast, ref int cursor, out CPos cell, out ImmutableArray<CPos> via, out int steps);
+	}
+
 	[RequireExplicitImplementation]
 	public interface IEditorActorOptions : ITraitInfoInterface
 	{

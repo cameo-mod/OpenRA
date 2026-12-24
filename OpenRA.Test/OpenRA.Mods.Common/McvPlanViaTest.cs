@@ -194,11 +194,11 @@ namespace OpenRA.Test
 
 		// ---- source pins on the manager ----------------------------------------------------------------------
 		[Test]
-		public void TheRevokePassRunsEveryTickRightAfterTheRelocationTimeoutsAndOnlyOverASnapshotOfTheOpenPlans()
+		public void TheRevokePassRunsEveryTickAfterRelocationAndYardLossChecksAndOnlyOverASnapshotOfTheOpenPlans()
 		{
 			var source = Source(ManagerSource);
 			var tick = Block(source, "void IBotTick.BotTick(IBot bot)");
-			Assert.That(Regex.IsMatch(tick, @"^\{\s*TickConyardRelocationTimeouts\(\);\s*RevokeOpenPlans\(bot\);"), Is.True);
+			Assert.That(Regex.IsMatch(tick, @"^\{\s*#if CAMEO_DEV_LOGGING\s*devSpans\.Begin\(\);\s*#endif\s*TickConyardRelocationTimeouts\(\);\s*TickYardLossRecovery\(bot\);\s*RevokeOpenPlans\(bot\);"), Is.True);
 			Assert.That(Regex.Count(source, @"RevokeOpenPlans\(bot\);"), Is.EqualTo(1));
 
 			var revoke = Block(source, "void RevokeOpenPlans(IBot bot)");
@@ -282,10 +282,12 @@ namespace OpenRA.Test
 			Assert.That(active, Is.LessThan(record));
 			Assert.That(record, Is.LessThan(ordered));
 
-			// The caller queues the shared deploy only after a plan that was not refused.
+			// A refused plan schedules neither the legacy transform nor the bound arrival.
 			var deploy = Block(source, "void DeployMcv(IBot bot, Actor mcv, bool move)");
-			Assert.That(Regex.IsMatch(deploy,
-				@"if \(QueueDeployAtCell\(bot, mcv, plan, provider, effects, actorInfo, bi, transformsInfo\.Offset\)\)\s*QueueDeployTransform\(bot, mcv, plan\.Cell\.Value\);\s*return;"), Is.True);
+			var accepted = Block(deploy, "if (QueueDeployAtCell(bot, mcv, plan, provider, effects, actorInfo, bi, transformsInfo.Offset))");
+			Assert.That(accepted, Does.Contain("BeginYardOrder(mcv, yardSafety, plan.Cell.Value, field, \"exact_plan\");")
+				.And.Contain("QueueDeployTransform(bot, mcv, plan.Cell.Value);"));
+			Assert.That(IndexIn(accepted, "if (yardSafety != null)"), Is.LessThan(IndexIn(accepted, "QueueDeployTransform(")));
 		}
 
 		[Test]
@@ -299,9 +301,49 @@ namespace OpenRA.Test
 
 			var shared = Block(source, "void QueueDeployTransform(IBot bot, Actor mcv, CPos desiredLocation)");
 			Assert.That(shared, Does.Contain("bot.QueueOrder(new Order(\"DeployTransform\", mcv, true));"));
-			Assert.That(shared, Does.Contain("n.UpdatedBaseCenter(desiredLocation);"));
-			Assert.That(shared, Does.Contain("n.UpdatedDefenseCenter(desiredLocation);"));
+			var notice = Block(source, "void NoteYardDeployPosition(CPos desiredLocation)");
+			Assert.That(notice, Does.Contain("n.UpdatedBaseCenter(desiredLocation);").And.Contain("n.UpdatedDefenseCenter(desiredLocation);"));
+			Assert.That(shared, Does.Contain("NoteYardDeployPosition(desiredLocation);"));
+
+			// The separate bound writer preserves the one legacy order site and sends the checked cell.
+			var boundSource = Source("OpenRA.Mods.Common/Traits/BotModules/McvExpansionManagerBotModule.YardSiteSafe01.cs");
+			var bound = Block(boundSource, "void QueueBoundYardDeploy(IBot bot, Actor mcv, BoundYardOrder order)");
+			Assert.That(bound, Does.Contain("Target.FromCell(world, cell)").And.Contain("NoteYardDeployPosition(cell);"));
 			Assert.That(Regex.Count(source, @"new Order\(""DeployTransform"""), Is.EqualTo(1));
+			Assert.That(Regex.Count(boundSource, @"new Order\(""DeployTransform"""), Is.EqualTo(1));
 		}
+
+		[Test]
+		public void NativeRedeployKeepsTheLegacyTransformAndDamagePath()
+		{
+			var manager = Source("OpenRA.Mods.Common/Traits/BotModules/McvExpansionManagerBotModule.YardSiteSafe01.cs");
+			var transforms = Source("OpenRA.Mods.Common/Traits/Transforms.cs");
+			var transfer = Source("OpenRA.Mods.Common/Activities/Transform.cs");
+			Assert.That(transfer, Does.Contain("TargetString = orderString == \"DeployTransform\" ? \"native_yard_redeploy\" : null"));
+			Assert.That(transforms, Does.Contain("GetTransformActivity(null, nativeRedeploy: true)"));
+			Assert.That(manager, Does.Contain("conyardRelocationTimeouts.ContainsKey(mcv)")
+				.And.Contain("Transform { NativeYardRedeploy: true, IsCanceling: false }")
+				.And.Contain("!HasStandingYard() || RelocatingYard(mcv)"));
+		}
+
+		[Test]
+		public void YardLossSearchDoesNotStopTheTripAndAWaitingMcvStillGetsTheNormalDamageAnswer()
+		{
+			var manager = Source(ManagerSource);
+			var respond = Block(manager, "void IBotRespondToAttack.RespondToAttack");
+			Assert.That(respond, Does.Contain("if (AnswerYardLossDamage(bot, self))").And.Contain("TryYardDamageOrder(bot, self)"));
+
+			var yardLoss = Source("OpenRA.Mods.Common/Traits/BotModules/McvExpansionManagerBotModule.YardLoss01.cs");
+			var drive = Block(yardLoss, "bool YardLossDriveSafe");
+			Assert.That(drive, Does.Contain("YardLossDestinationSafe(order.Planned)").And.Not.Contain("YardLossCellSafe"));
+			var arrival = Block(yardLoss, "void TickBoundYardLoss");
+			Assert.That(arrival, Does.Contain("YardLossCellSafe(mcv, mcv.Location)"));
+
+			var answer = Block(yardLoss, "bool AnswerYardLossDamage");
+			Assert.That(answer, Does.Contain("if (!YardLossBound(mcv) || mcv.IsIdle)").And.Contain("FailYardLoss(bot, mcv, \"yard_loss_danger\", true)"));
+			var tick = Block(yardLoss, "void TickYardLossRecovery");
+			Assert.That(IndexIn(tick, "if (site == McvYardLossSite.Searching)"), Is.LessThan(IndexIn(tick, "new Order(\"Stop\", mcv, false)")));
+		}
+
 	}
 }

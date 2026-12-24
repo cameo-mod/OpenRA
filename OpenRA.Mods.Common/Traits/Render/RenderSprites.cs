@@ -207,8 +207,11 @@ namespace OpenRA.Mods.Common.Traits.Render
 				if (!a.IsVisible)
 					continue;
 
-				foreach (var r in a.Animation.Render(self, a.PaletteReference))
-					yield return r;
+				var (shadow, image) = a.Animation.RenderPair(self, a.PaletteReference);
+				if (shadow != null)
+					yield return shadow;
+
+				yield return image;
 			}
 		}
 

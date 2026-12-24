@@ -59,6 +59,12 @@ namespace OpenRA.Graphics
 
 		public IRenderable[] Render(WPos pos, in WVec offset, int zOffset, PaletteReference palette)
 		{
+			var (shadow, image) = RenderPair(pos, offset, zOffset, palette);
+			return shadow == null ? [image] : [shadow, image];
+		}
+
+		internal (IRenderable Shadow, IRenderable Image) RenderPair(WPos pos, in WVec offset, int zOffset, PaletteReference palette)
+		{
 			var tintModifiers = CurrentSequence.IgnoreWorldTint ? TintModifiers.IgnoreWorldTint : TintModifiers.None;
 			var alpha = CurrentSequence.GetAlpha(CurrentFrame);
 			var (image, rotation) = CurrentSequence.GetSpriteWithRotation(CurrentFrame, facingFunc());
@@ -75,10 +81,10 @@ namespace OpenRA.Graphics
 					shadow, pos, offset - new WVec(0, 0, height), CurrentSequence.ShadowZOffset + zOffset + height, palette,
 					CurrentSequence.Scale, 1f, Vector3.One, tintModifiers,
 					true, rotation);
-				return [shadowRenderable, imageRenderable];
+				return (shadowRenderable, imageRenderable);
 			}
 
-			return [imageRenderable];
+			return (null, imageRenderable);
 		}
 
 		public IRenderable[] RenderUI(WorldRenderer wr, int2 pos, in WVec offset, int zOffset, PaletteReference palette, float scale = 1f, float rotation = 0f)

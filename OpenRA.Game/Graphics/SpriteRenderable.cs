@@ -60,14 +60,22 @@ namespace OpenRA.Graphics
 		readonly WPos pos;
 		readonly float scale;
 		readonly WAngle rotation = WAngle.Zero;
-		readonly SpriteMaterialization? materialization;
+		// Only the reveal effect pays for its shader parameters. Copies share immutable data.
+		sealed class Reveal
+		{
+			public readonly SpriteMaterialization Value;
+
+			public Reveal(in SpriteMaterialization value) { Value = value; }
+		}
+
+		readonly Reveal materialization;
 
 		public SpriteRenderable(Sprite sprite, WPos pos, WVec offset, int zOffset, PaletteReference palette, float scale, float alpha,
 			Vector3 tint, TintModifiers tintModifiers, bool isDecoration, WAngle rotation)
 			: this(sprite, pos, offset, zOffset, palette, scale, alpha, tint, tintModifiers, isDecoration, rotation, null) { }
 
 		SpriteRenderable(Sprite sprite, WPos pos, WVec offset, int zOffset, PaletteReference palette, float scale, float alpha,
-			Vector3 tint, TintModifiers tintModifiers, bool isDecoration, WAngle rotation, SpriteMaterialization? materialization)
+			Vector3 tint, TintModifiers tintModifiers, bool isDecoration, WAngle rotation, Reveal materialization)
 		{
 			this.sprite = sprite;
 			this.pos = pos;
@@ -142,7 +150,7 @@ namespace OpenRA.Graphics
 		public SpriteRenderable WithMaterialization(in SpriteMaterialization value)
 		{
 			return new SpriteRenderable(sprite, pos, Offset, ZOffset, Palette, scale, Alpha, Tint, TintModifiers,
-				IsDecoration, rotation, value);
+				IsDecoration, rotation, new Reveal(value));
 		}
 
 		Vector3 ScreenPosition(WorldRenderer wr)
@@ -167,7 +175,7 @@ namespace OpenRA.Graphics
 			else if ((TintModifiers & TintModifiers.ReplaceColor) != 0)
 				a *= -1;
 
-			if (materialization.HasValue)
+			if (materialization != null)
 				wsr.DrawMaterializedSprite(sprite, Palette, ScreenPosition(wr), scale, t, a,
 					rotation.RendererRadians(), materialization.Value);
 			else

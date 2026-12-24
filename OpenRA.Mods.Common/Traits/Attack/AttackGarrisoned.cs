@@ -37,7 +37,7 @@ namespace OpenRA.Mods.Common.Traits
 		public readonly string MuzzlePalette = "effect";
 		[Desc("Fixed synchronized interval between passenger opportunity scans. No random port or scan selection.")]
 		public readonly int ScanInterval = 5;
-		[Desc("Explicit acknowledgement that occupants exceeding available ports cannot fire.")]
+		[Desc("Legacy map compatibility only. Every armed occupant receives a firing station.")]
 		public readonly bool NoFireOverflow = false;
 		public IReadOnlyList<FirePort> Ports { get; private set; }
 
@@ -66,6 +66,7 @@ namespace OpenRA.Mods.Common.Traits
 	public sealed class FirePortStation
 	{
 		public readonly int PortIndex;
+		internal readonly int StationIndex;
 		public Actor Occupant { get; internal set; }
 		internal Armament[] Arms = [];
 		internal PassengerWeaponStation[] WeaponStations = [];
@@ -78,8 +79,15 @@ namespace OpenRA.Mods.Common.Traits
 		public Target OpportunityTarget { get; internal set; }
 		internal bool RequestedForce, OpportunityForce, Persistent, Retaliating;
 		internal int ScanTicks;
+		internal int NextRetaliationTick;
 		internal readonly List<AnimationWithOffset> Muzzles = [];
-		public FirePortStation(int index) { PortIndex = index; }
+		public FirePortStation(int index) : this(index, index) { }
+
+		internal FirePortStation(int index, int portIndex)
+		{
+			StationIndex = index;
+			PortIndex = portIndex;
+		}
 	}
 
 	internal sealed class PassengerWeaponStation
@@ -97,7 +105,8 @@ namespace OpenRA.Mods.Common.Traits
 	{
 		public new readonly AttackGarrisonedInfo Info;
 		readonly Actor host;
-		readonly FirePortStation[] stations;
+		FirePortStation[] stations;
+		readonly WDist maximumPortOffset;
 		readonly List<Actor> reconcileOccupants = [];
 		readonly HashSet<Actor> reconcileOccupantSet = [];
 		INotifyAttack[] notifyAttacks;
@@ -112,6 +121,7 @@ namespace OpenRA.Mods.Common.Traits
 			host = self;
 			Info = info;
 			stations = Enumerable.Range(0, info.PortOffsets.Length).Select(i => new FirePortStation(i)).ToArray();
+			maximumPortOffset = new WDist(info.PortOffsets.Max(offset => offset.Length));
 		}
 
 		[VerifySync]
@@ -129,7 +139,8 @@ namespace OpenRA.Mods.Common.Traits
 					}
 					foreach (var port in stations)
 					{
-						hash = hash * 31 + port.PortIndex;
+						hash = hash * 31 + port.StationIndex;
+						hash = hash * 31 + port.NextRetaliationTick;
 						hash = hash * 31 + (int)(port.Occupant?.ActorID ?? 0);
 						hash = hash * 31 + Sync.HashTarget(port.RequestedTarget);
 						hash = hash * 31 + (int)port.RequestedTarget.Type;
@@ -174,12 +185,18 @@ namespace OpenRA.Mods.Common.Traits
 			}
 
 			if (station == null)
-				return;
+			{
+				var index = stations.Length;
+				station = new FirePortStation(index, index % Info.PortOffsets.Length);
+				Array.Resize(ref stations, index + 1);
+				stations[index] = station;
+			}
+
 			station.Occupant = actor;
-			station.ScanTicks = station.PortIndex % Info.ScanInterval + 1;
+			station.ScanTicks = InitialPhase(station);
 			station.Arms = actor.TraitsImplementing<Armament>().Where(a => Info.Armaments.Contains(a.Info.Name)).ToArray();
 			station.WeaponStations = station.Arms.GroupBy(a => a.Turret)
-				.Select(g => new PassengerWeaponStation { Turret = g.Key, Arms = g.ToArray() }).ToArray();
+				.Select(g => new PassengerWeaponStation { Turret = g.Key, Arms = g.ToArray(), ScanTicks = station.ScanTicks }).ToArray();
 			station.AutoTarget = actor.TraitOrDefault<AutoTarget>();
 			station.Facing = actor.TraitOrDefault<IFacing>();
 			station.Position = actor.TraitOrDefault<IPositionable>();
@@ -217,11 +234,13 @@ namespace OpenRA.Mods.Common.Traits
 		{
 			station.RequestedTarget = station.OpportunityTarget = Target.Invalid;
 			station.RequestedForce = station.OpportunityForce = station.Persistent = station.Retaliating = false;
-			station.ScanTicks = station.PortIndex % Info.ScanInterval + 1;
+			station.ScanTicks = InitialPhase(station);
+			if (station.Occupant == null)
+				station.NextRetaliationTick = 0;
 			foreach (var weaponStation in station.WeaponStations)
 			{
 				weaponStation.Target = Target.Invalid;
-				weaponStation.ScanTicks = 0;
+				weaponStation.ScanTicks = station.ScanTicks;
 			}
 		}
 		void AddReconcileOccupant(Actor actor)
@@ -279,9 +298,8 @@ namespace OpenRA.Mods.Common.Traits
 					hasFreeStation = true;
 			}
 
-			// Reconcile entry/load and exits. Existing bindings never move. Overflow gets
-			// a station only when a free port appears, not by modulo sharing.
-			if (changed || hasFreeStation)
+			// Existing bindings never move. Reconcile can also restore occupants loaded without an entry notification.
+			if (changed || hasFreeStation || reconcileOccupants.Count > stations.Length)
 				foreach (var actor in reconcileOccupants)
 					Enter(actor);
 		}
@@ -290,20 +308,42 @@ namespace OpenRA.Mods.Common.Traits
 		void INotifyFirePortOccupantEntered.OnFirePortOccupantEntered(Actor self, Actor actor) => Enter(actor);
 		void INotifyFirePortOccupantExited.OnFirePortOccupantExited(Actor self, Actor actor) => Exit(actor);
 
-		WVec Offset(FirePortStation station)
+		bool SharesPort(FirePortStation station) => station.StationIndex >= Info.PortOffsets.Length;
+		WDist ScanOffset(FirePortStation station) => SharesPort(station) ? maximumPortOffset : new WDist(Offset(station).Length);
+		WVec Offset(FirePortStation station) => Offset(station.PortIndex);
+		WVec Offset(int port)
 		{
 			var orientation = coords?.QuantizeOrientation(host.Orientation) ?? host.Orientation;
-			var offset = Info.PortOffsets[station.PortIndex].Rotate(orientation);
+			var offset = Info.PortOffsets[port].Rotate(orientation);
 			return coords?.LocalToWorld(offset) ?? offset;
 		}
-		bool InCone(FirePortStation station, in Target target)
+
+		bool InCone(int port, in Target target)
 		{
 			if (Info.PortCones == null)
 				return true;
-			var yaw = (target.CenterPosition - (host.CenterPosition + Offset(station))).Yaw;
-			var portYaw = (facing?.Facing ?? host.Orientation.Yaw) + (Info.PortYaws?[station.PortIndex] ?? WAngle.Zero);
+			var yaw = (target.CenterPosition - (host.CenterPosition + Offset(port))).Yaw;
+			var portYaw = (facing?.Facing ?? host.Orientation.Yaw) + (Info.PortYaws?[port] ?? WAngle.Zero);
 			var delta = Math.Min((yaw - portYaw).Angle, (portYaw - yaw).Angle);
-			return delta <= Info.PortCones[station.PortIndex].Angle;
+			return delta <= Info.PortCones[port].Angle;
+		}
+
+		static bool InRange(Armament arm, in Target target, WPos position) =>
+			target.IsInRange(position, arm.MaxRange())
+			&& (arm.Weapon.MinRange == WDist.Zero || !target.IsInRange(position, arm.Weapon.MinRange));
+
+		int SharedPortFor(FirePortStation station, Armament arm, in Target target, bool checkRange)
+		{
+			// Unrestricted ports need no cone fallback. Otherwise try the preferred geometry first.
+			var count = Info.PortCones == null ? 1 : Info.PortOffsets.Length;
+			for (var i = 0; i < count; i++)
+			{
+				var port = (station.PortIndex + i) % Info.PortOffsets.Length;
+				if (InCone(port, target) && (!checkRange || InRange(arm, target, host.CenterPosition + Offset(port))))
+					return port;
+			}
+
+			return -1;
 		}
 		bool Valid(in Target target) => (target.Type != TargetType.Actor || target.Actor.CanBeViewedByPlayer(host.Owner))
 			&& (target.Type != TargetType.FrozenActor || Info.TargetFrozenActors) && target.IsValidFor(host);
@@ -317,8 +357,9 @@ namespace OpenRA.Mods.Common.Traits
 		}
 		IEnumerable<Armament> Eligible(FirePortStation station, Target target, bool force, bool checkRange, bool checkCone = true, bool includePaused = false)
 		{
+			var sharedGeometry = checkCone && SharesPort(station);
 			if (!host.IsInWorld || host.IsDead || host.WillDispose || station.Occupant == null || station.Occupant.IsDead
-				|| !Valid(target) || checkCone && !InCone(station, target))
+				|| !Valid(target) || checkCone && !sharedGeometry && !InCone(station.PortIndex, target))
 				yield break;
 			if (!force && (target.RequiresForceFire || target.Type == TargetType.Terrain && !Info.TargetTerrainWithoutForceFire))
 				yield break;
@@ -327,8 +368,8 @@ namespace OpenRA.Mods.Common.Traits
 			foreach (var arm in station.Arms)
 				if (!arm.IsTraitDisabled && (includePaused || !arm.IsTraitPaused) && arm.Weapon.IsValidAgainst(target, host.World, host)
 					&& (owner == null || (force ? arm.Info.ForceTargetRelationships : arm.Info.TargetRelationships).HasRelationship(host.Owner.RelationshipWith(owner)))
-					&& (!checkRange || target.IsInRange(position, arm.MaxRange())
-						&& (arm.Weapon.MinRange == WDist.Zero || !target.IsInRange(position, arm.Weapon.MinRange))))
+					&& (sharedGeometry ? SharedPortFor(station, arm, target, checkRange) >= 0
+						: !checkRange || InRange(arm, target, position)))
 					yield return arm;
 		}
 		public bool CanFireFromPort(int port, in Target target) => !IsTraitDisabled && !IsTraitPaused
@@ -352,7 +393,8 @@ namespace OpenRA.Mods.Common.Traits
 		internal WAngle? TurnTowardPort(Target target, bool force)
 		{
 			foreach (var station in stations)
-				if (Eligible(station, target, force, true, false).Any() && !InCone(station, target))
+				if (Eligible(station, target, force, true, false).Any()
+					&& (SharesPort(station) ? !Eligible(station, target, force, true).Any() : !InCone(station.PortIndex, target)))
 					return (target.CenterPosition - (host.CenterPosition + Offset(station))).Yaw
 						- (Info.PortYaws?[station.PortIndex] ?? WAngle.Zero);
 			return null;
@@ -362,14 +404,91 @@ namespace OpenRA.Mods.Common.Traits
 			var t = target;
 			return IsTraitDisabled || IsTraitPaused ? [] : stations.SelectMany(s => Eligible(s, t, false, true));
 		}
-		Target Scan(FirePortStation station)
+		int InitialPhase(FirePortStation station) =>
+			(int)(((long)host.ActorID + station.StationIndex) % Info.ScanInterval) + 1;
+
+		readonly List<Target> scanPool = [];
+		bool poolReady;
+
+		IReadOnlyList<Target> Candidates()
+		{
+			if (poolReady)
+				return scanPool;
+
+			poolReady = true;
+			var range = WDist.Zero;
+			foreach (var port in stations)
+				if (port.Occupant != null)
+					foreach (var arm in port.Arms)
+					{
+						var reach = arm.MaxRange() + ScanOffset(port);
+						if (reach > range)
+							range = reach;
+					}
+
+			foreach (var actor in host.World.FindActorsInCircle(host.CenterPosition, range))
+				scanPool.Add(Target.FromActor(actor));
+			if (Info.TargetFrozenActors && host.Owner.FrozenActorLayer != null)
+				foreach (var frozen in host.Owner.FrozenActorLayer.FrozenActorsInCircle(host.World, host.CenterPosition, range))
+					scanPool.Add(Target.FromFrozenActor(frozen));
+
+			return scanPool;
+		}
+
+#if CAMEO_DEV_LOGGING
+		sealed class ScanTotals
+		{
+			public readonly HashSet<uint> Hosts = [];
+			public int Calls;
+			public long Peak;
+			public int Due;
+		}
+
+		static readonly System.Runtime.CompilerServices.ConditionalWeakTable<World, ScanTotals> ScanWindows = new();
+
+		void MeasureScan(long start)
+		{
+			var now = host.World.WorldTick;
+			if (now <= 10)
+				return;
+			var us = (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000000L / System.Diagnostics.Stopwatch.Frequency;
+			var window = ScanWindows.GetValue(host.World, _ => new ScanTotals());
+			window.Hosts.Add(host.ActorID);
+			window.Calls++;
+			window.Peak = Math.Max(window.Peak, us);
+			if (now < window.Due && us < 5000)
+				return;
+			Log.Write("debug", $"FIREPORT-SCAN t={now} calls={window.Calls} peak_us={window.Peak} garrisons={window.Hosts.Count}");
+			window.Due = now + 250;
+			window.Hosts.Clear();
+			window.Calls = 0;
+			window.Peak = 0;
+		}
+#endif
+
+		Target ScanPort(FirePortStation station, Armament[] arms, Func<Target, bool> accepts)
+		{
+#if CAMEO_DEV_LOGGING
+			var stamp = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
+			var result = station.AutoTarget.ScanForTarget(host, arms, accepts, Info.TargetFrozenActors, ScanOffset(station),
+				(a, t) => Eligible(station, t, false, true).Contains(a), Candidates());
+#if CAMEO_DEV_LOGGING
+			MeasureScan(stamp);
+#endif
+			return result;
+		}
+
+		Target Scan(FirePortStation station, bool tick = false)
 		{
 			var hostTarget = host.TraitOrDefault<AutoTarget>();
 			if (!host.IsInWorld || host.IsDead || host.WillDispose || IsTraitDisabled || IsTraitPaused
 				|| hostTarget?.IsTraitDisabled == true || hostTarget?.Stance < UnitStance.Defend)
 				return Target.Invalid;
+			if (tick && station.AutoTarget != null)
+				return ScanPort(station, station.Arms, t => Eligible(station, t, false, true).Any());
 			return station.AutoTarget?.ScanForTarget(host, station.Arms,
-				t => Eligible(station, t, false, true).Any(), Info.TargetFrozenActors, new WDist(Offset(station).Length),
+				t => Eligible(station, t, false, true).Any(), Info.TargetFrozenActors, ScanOffset(station),
 				(a, t) => Eligible(station, t, false, true).Contains(a)) ?? Target.Invalid;
 		}
 		bool MayRetainOpportunity(FirePortStation station, Target target)
@@ -491,14 +610,18 @@ namespace OpenRA.Mods.Common.Traits
 				return;
 			var target = Target.FromActor(info.Attacker);
 			foreach (var station in stations)
-				if (station.RequestedTarget.Type == TargetType.Invalid && station.AutoTarget != null
+				if (self.World.WorldTick >= station.NextRetaliationTick && station.RequestedTarget.Type == TargetType.Invalid && station.AutoTarget != null
 					&& !station.AutoTarget.IsTraitDisabled && station.AutoTarget.Stance >= UnitStance.ReturnFire
 					&& Eligible(station, target, false, true).Any())
 				{
-					var preferred = Scan(station);
-					station.OpportunityTarget = preferred.Type != TargetType.Invalid ? preferred : target;
+					if (Eligible(station, station.OpportunityTarget, station.OpportunityForce, true).Any()
+						|| station.WeaponStations.Any(g => Eligible(station, g.Target, false, true).Any(g.Arms.Contains)))
+						continue;
+
+					station.NextRetaliationTick = self.World.WorldTick + Info.ScanInterval;
+					station.OpportunityTarget = target;
 					station.OpportunityForce = station.Persistent = false;
-					station.Retaliating = preferred.Type == TargetType.Invalid;
+					station.Retaliating = true;
 				}
 		}
 
@@ -535,21 +658,38 @@ namespace OpenRA.Mods.Common.Traits
 				var hasRequest = station.RequestedTarget.Type != TargetType.Invalid;
 				var target = station.RequestedTarget;
 				var force = station.RequestedForce;
-				if (!hasRequest)
+				var hasTurret = station.WeaponStations.Any(g => g.Turret != null);
+				var shared = SharesPort(station);
+				if (!hasRequest && (!hasTurret || (!shared && !station.Retaliating)))
 				{
 					target = RefreshTarget(station.OpportunityTarget);
 					force = station.OpportunityForce;
 					OpenRA.Support.SimAgg.End(span, OpenRA.Support.SimPass.Trait, typeof(RefreshSpan));
 					span = OpenRA.Support.SimAgg.Begin();
+					var scanNow = --station.ScanTicks <= 0;
+					if (scanNow)
+						station.ScanTicks = Info.ScanInterval;
 					var rescan = station.AutoTarget?.Info.DynamicWeaponPriority == true && !station.Persistent && !station.Retaliating
-						&& --station.ScanTicks <= 0;
+						&& scanNow;
+					if (scanNow && station.Retaliating && !station.Persistent && Info.OpportunityFire
+						&& station.AutoTarget != null && !station.AutoTarget.IsTraitDisabled && station.AutoTarget.Stance >= UnitStance.Defend)
+					{
+						var preferred = Scan(station, true);
+						scanNow = false;
+						if (preferred.Type != TargetType.Invalid)
+						{
+							target = preferred;
+							force = station.OpportunityForce = station.Retaliating = false;
+						}
+					}
+
 					if (rescan || !MayRetainOpportunity(station, target) || !Eligible(station, target, force, true).Any())
 					{
 						target = Target.Invalid;
-						if ((rescan || --station.ScanTicks <= 0) && Info.OpportunityFire)
+						if (scanNow && Info.OpportunityFire)
 						{
 							station.ScanTicks = Info.ScanInterval;
-							target = Scan(station);
+							target = Scan(station, true);
 						}
 						force = station.OpportunityForce = station.Persistent = station.Retaliating = false;
 					}
@@ -558,7 +698,7 @@ namespace OpenRA.Mods.Common.Traits
 				}
 				else
 					OpenRA.Support.SimAgg.End(span, OpenRA.Support.SimPass.Trait, typeof(RefreshSpan));
-				if (station.WeaponStations.Any(g => g.Turret != null))
+				if (hasTurret)
 				{
 					span = OpenRA.Support.SimAgg.Begin();
 					FireWeaponStations(station);
@@ -573,20 +713,53 @@ namespace OpenRA.Mods.Common.Traits
 					continue;
 				}
 				IsAiming = true;
+				if (SharesPort(station))
+				{
+					FireFromSharedPorts(station, arms, target, null);
+					OpenRA.Support.SimAgg.End(span, OpenRA.Support.SimPass.Trait, typeof(FireSpan));
+					continue;
+				}
+
 				var position = self.CenterPosition + Offset(station);
 				var yaw = (target.CenterPosition - position).Yaw;
 				if (station.Facing != null)
 					station.Facing.Facing = yaw;
 				station.Position?.SetCenterPosition(station.Occupant, position);
 				foreach (var arm in arms)
-					FireArm(station, arm, target, yaw);
+					FireArm(station, arm, target, yaw, station.PortIndex);
 				OpenRA.Support.SimAgg.End(span, OpenRA.Support.SimPass.Trait, typeof(FireSpan));
 			}
+			scanPool.Clear();
+			poolReady = false;
 			span = OpenRA.Support.SimAgg.Begin();
 			base.Tick(self);
 			OpenRA.Support.SimAgg.End(span, OpenRA.Support.SimPass.Trait, typeof(BaseTickSpan));
 		}
-		void FireArm(FirePortStation station, Armament arm, Target target, WAngle yaw)
+		void FireFromSharedPorts(FirePortStation station, Armament[] arms, Target target, Turreted turret)
+		{
+			var occupant = station.Occupant;
+			var aimChecked = false;
+			foreach (var arm in arms)
+			{
+				var port = SharedPortFor(station, arm, target, true);
+				if (port < 0)
+					continue;
+
+				var position = host.CenterPosition + Offset(port);
+				station.Position?.SetCenterPosition(occupant, position);
+				if (!aimChecked && turret != null && !turret.FaceTarget(occupant, target))
+					return;
+
+				aimChecked = true;
+				var yaw = turret?.WorldOrientation.Yaw ?? (target.CenterPosition - position).Yaw;
+				if (turret == null && station.Facing != null)
+					station.Facing.Facing = yaw;
+
+				FireArm(station, arm, target, yaw, port);
+			}
+		}
+
+		void FireArm(FirePortStation station, Armament arm, Target target, WAngle yaw, int port)
 		{
 			// CheckFire runs the weapon and every INotifyAttack of the host and the occupant synchronously: its own span.
 			var span = OpenRA.Support.SimAgg.Begin();
@@ -595,7 +768,7 @@ namespace OpenRA.Mods.Common.Traits
 			if (!fired || arm.Info.MuzzleSequence == null || station.Render == null)
 				return;
 			var animation = new Animation(host.World, station.Render.GetImage(station.Occupant), () => yaw);
-			var muzzle = new AnimationWithOffset(animation, () => Offset(station), () => false,
+			var muzzle = new AnimationWithOffset(animation, () => Offset(port), () => false,
 				p => RenderUtils.ZOffsetFromCenter(host, p, 1024));
 			station.Muzzles.Add(muzzle);
 			animation.PlayThen(arm.Info.MuzzleSequence, () => station.Muzzles.Remove(muzzle));
@@ -605,32 +778,44 @@ namespace OpenRA.Mods.Common.Traits
 			var occupant = station.Occupant;
 			var position = host.CenterPosition + Offset(station);
 			station.Position?.SetCenterPosition(occupant, position);
+			var replacement = Target.Invalid;
 			foreach (var group in station.WeaponStations)
 			{
+				var scanNow = --group.ScanTicks <= 0;
+				if (scanNow)
+					group.ScanTicks = Info.ScanInterval;
 				bool EligibleGroup(Target t, bool force) => Eligible(station, t, force, true).Any(group.Arms.Contains);
 				var target = station.RequestedTarget;
 				var force = station.RequestedForce;
 				if (!EligibleGroup(target, force))
 				{
 					force = station.Persistent && station.OpportunityForce;
-					if ((station.Persistent || station.Retaliating) && MayRetainOpportunity(station, station.OpportunityTarget)
+					var hostAuto = host.TraitOrDefault<AutoTarget>();
+					var mayScan = Info.OpportunityFire && hostAuto?.IsTraitDisabled != true
+						&& !(hostAuto?.Stance < UnitStance.Defend) && station.AutoTarget != null
+						&& !station.AutoTarget.IsTraitDisabled && station.AutoTarget.Stance >= UnitStance.Defend;
+					if (station.Retaliating && !station.Persistent && mayScan && scanNow)
+					{
+						target = ScanPort(station, group.Arms, t => EligibleGroup(t, false));
+						scanNow = false;
+					}
+					else
+						target = Target.Invalid;
+
+					if (target.Type != TargetType.Invalid)
+						replacement = target;
+					else if ((station.Persistent || station.Retaliating) && MayRetainOpportunity(station, station.OpportunityTarget)
 						&& EligibleGroup(station.OpportunityTarget, force))
 						target = station.OpportunityTarget;
 					else
 					{
 						force = false;
-						var hostAuto = host.TraitOrDefault<AutoTarget>();
-						var mayScan = Info.OpportunityFire && hostAuto?.IsTraitDisabled != true
-							&& !(hostAuto?.Stance < UnitStance.Defend) && station.AutoTarget != null
-							&& !station.AutoTarget.IsTraitDisabled && station.AutoTarget.Stance >= UnitStance.Defend;
 						if (!mayScan)
 							group.Target = Target.Invalid;
-						else if (--group.ScanTicks <= 0 || !EligibleGroup(group.Target, false))
+						else if (scanNow)
 						{
 							group.ScanTicks = Info.ScanInterval;
-							group.Target = station.AutoTarget.ScanForTarget(host, group.Arms, t => EligibleGroup(t, false),
-									Info.TargetFrozenActors, new WDist(Offset(station).Length),
-									(a, t) => Eligible(station, t, false, true).Contains(a)) ;
+							group.Target = ScanPort(station, group.Arms, t => EligibleGroup(t, false));
 						}
 						target = group.Target;
 					}
@@ -654,6 +839,12 @@ namespace OpenRA.Mods.Common.Traits
 						((AttackTurretedInfo)at.Info).Turrets.Contains(aimingTurret.Name)))
 						aimingTurret = null;
 				}
+				if (SharesPort(station))
+				{
+					FireFromSharedPorts(station, arms, target, aimingTurret);
+					continue;
+				}
+
 				if (aimingTurret != null)
 				{
 					if (!aimingTurret.FaceTarget(occupant, target))
@@ -662,7 +853,13 @@ namespace OpenRA.Mods.Common.Traits
 				else if (station.Facing != null)
 					station.Facing.Facing = (target.CenterPosition - position).Yaw;
 				foreach (var arm in arms)
-					FireArm(station, arm, target, aimingTurret?.WorldOrientation.Yaw ?? (target.CenterPosition - position).Yaw);
+					FireArm(station, arm, target, aimingTurret?.WorldOrientation.Yaw ?? (target.CenterPosition - position).Yaw, station.PortIndex);
+			}
+
+			if (replacement.Type != TargetType.Invalid)
+			{
+				station.OpportunityTarget = replacement;
+				station.OpportunityForce = station.Retaliating = false;
 			}
 		}
 

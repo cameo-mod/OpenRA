@@ -53,8 +53,16 @@ namespace OpenRA.Test
 		public class SpatialIndex : DispatchProxy
 		{
 			public readonly List<Actor> Targets = [];
-			protected override object Invoke(MethodInfo method, object[] args) => method.Name == "ActorsInBox"
-				? Targets : throw new NotSupportedException(method.Name);
+			public int Searches { get; private set; }
+
+			protected override object Invoke(MethodInfo method, object[] args)
+			{
+				if (method.Name != "ActorsInBox")
+					throw new NotSupportedException(method.Name);
+
+				Searches++;
+				return Targets;
+			}
 		}
 		sealed class SpaceInfo : TraitInfo, IOccupySpaceInfo, IFacingInfo
 		{
@@ -98,7 +106,7 @@ namespace OpenRA.Test
 			public readonly Actor Host, Rifle, Rocket, Infantry, Tank;
 			public readonly AttackGarrisoned Attack;
 			public readonly Recorder Recorder;
-			public Fixture(WVec[] offsets = null, WAngle[] cones = null, WAngle[] yaws = null, bool cargo = false, AttackGarrisonedInfo schema = null, int rifleMinRange = 0, bool dynamicPriority = false, bool takeCover = false, string takeCoverDriver = null)
+			public Fixture(WVec[] offsets = null, WAngle[] cones = null, WAngle[] yaws = null, bool cargo = false, AttackGarrisonedInfo schema = null, int rifleMinRange = 0, bool dynamicPriority = false, bool takeCover = false, string takeCoverDriver = null, int capacity = 8)
 			{
 				Log.AddChannel("debug", null);
 				Own = Player("own", "enemy"); Enemy = Player("enemy", "own");
@@ -133,7 +141,7 @@ namespace OpenRA.Test
 				var actors = new Dictionary<string, ActorInfo>
 				{
 					["host"] = new("host", new SpaceInfo(), body, hostInfo,
-						cargo ? Info<CargoInfo>(("MaxWeight", 8)) : Info<OpenRA.Mods.AS.Traits.GarrisonableInfo>(("MaxWeight", 8)),
+						cargo ? Info<CargoInfo>(("MaxWeight", capacity)) : Info<OpenRA.Mods.AS.Traits.GarrisonableInfo>(("MaxWeight", capacity)),
 						new RecorderInfo(), new AutoTargetInfo()),
 					["rifle"] = Passenger("rifle", "rifle", "Infantry"),
 					["rocket"] = Passenger("rocket", "rocket", "Vehicle"),
@@ -402,7 +410,9 @@ namespace OpenRA.Test
 			var token = multi.GrantCondition(condition);
 			f.Tick();
 			Assert.That(f.Recorder.Events.Count, Is.EqualTo(2), "A disabled or paused real turret must stay silent.");
-			multi.RevokeCondition(token); f.Tick();
+			multi.RevokeCondition(token);
+			for (var i = 0; i < f.Attack.Info.ScanInterval; i++)
+				f.Tick();
 			Assert.That(f.Recorder.Events.Count, Is.EqualTo(4));
 		}
 
@@ -460,6 +470,9 @@ namespace OpenRA.Test
 			Assert.That(f.Rifle.Trait<AutoTarget>().Info.DynamicWeaponPriority, Is.True);
 			Assert.That(WeaponTargetScore.Against(f.Rifle.Trait<Armament>(), f.Rifle, f.Tank).CompareTo(new WeaponTargetScore(120, 1)), Is.Zero);
 			f.Tick();
+			// One port scans per tick, so the second port has its first scan on the next tick.
+			Assert.That(f.Attack.Stations.Select(s => s.OpportunityTarget.Actor), Is.EqualTo(new[] { f.Tank, null }));
+			f.Tick();
 			Assert.That(f.Attack.Stations.Select(s => s.OpportunityTarget.Actor), Is.EqualTo(new[] { f.Tank, f.Infantry }));
 			Assert.That(f.Recorder.Events.Count, Is.EqualTo(2));
 		}
@@ -488,14 +501,118 @@ namespace OpenRA.Test
 		{
 			var f = new Fixture(); var third = f.Create("rifle", f.Own, WPos.Zero);
 			f.Enter(f.Rifle); f.Enter(f.Rocket); f.Enter(third); f.Tick();
-			Assert.That(f.Attack.Stations.Select(s => s.Occupant), Is.EqualTo(new[] { f.Rifle, f.Rocket }));
+			Assert.That(f.Attack.Stations.Select(s => s.Occupant), Is.EqualTo(new[] { f.Rifle, f.Rocket, third }));
 			f.Exit(f.Rifle); f.Tick();
-			Assert.That(f.Attack.Stations.Select(s => s.Occupant), Is.EqualTo(new[] { third, f.Rocket }));
+			Assert.That(f.Attack.Stations.Select(s => s.Occupant), Is.EqualTo(new[] { null, f.Rocket, third }));
 			Assert.That(f.Attack.Stations.Any(s => s.Occupant == f.Rifle), Is.False);
 			var count = f.Recorder.Events.Count;
 			for (var i = 0; i < 4; i++) ((ITick)f.Rifle.Trait<Armament>()).Tick(f.Rifle);
 			f.Rifle.Trait<Armament>().CheckFire(f.Rifle, f.Rifle.Trait<IFacing>(), Target.FromActor(f.Infantry));
 			Assert.That(f.Recorder.Events.Count, Is.EqualTo(count));
+			f.Enter(f.Rifle);
+			Assert.That(f.Attack.Stations.Select(s => s.Occupant), Is.EqualTo(new[] { f.Rifle, f.Rocket, third }));
+		}
+
+		[TestCase(6, 10, true)]
+		[TestCase(8, 12, false)]
+		public void AllPassengersFireWithFewerAuthoredPorts(int ports, int capacity, bool cargo)
+		{
+			var f = new Fixture(offsets: new WVec[ports], cargo: cargo, capacity: capacity);
+			var passengers = Enumerable.Range(0, capacity)
+				.Select(i => f.Create(i % 2 == 0 ? "rifle" : "rocket", f.Own, WPos.Zero)).ToArray();
+			foreach (var passenger in passengers)
+			{
+				f.Enter(passenger);
+				passenger.IsInWorld = false;
+			}
+
+			var rng = f.World.SharedRandom.Last;
+			f.Host.ResolveOrder(new Order("Attack", f.Host, Target.FromActor(f.Infantry), false));
+			f.Host.CurrentActivity.TickOuter(f.Host);
+			f.Tick();
+
+			Assert.That(f.Attack.Stations.Select(s => s.Occupant), Is.EqualTo(passengers));
+			Assert.That(f.Attack.Stations.Select(s => s.PortIndex), Is.EqualTo(Enumerable.Range(0, capacity).Select(i => i % ports)));
+			Assert.That(f.Recorder.Events.Count, Is.EqualTo(capacity));
+			Assert.That(f.World.SharedRandom.Last, Is.EqualTo(rng));
+		}
+
+		[Test]
+		public void FirstStationsShareOneQueryPerDueTick()
+		{
+			var f = new Fixture(takeCover: true);
+			f.Enter(f.Rifle);
+			f.Enter(f.Rocket);
+			for (var i = 0; i < f.Attack.Info.ScanInterval; i++)
+				f.Enter(f.Create("rifle", f.Own, WPos.Zero));
+
+			var spatial = (SpatialIndex)(object)f.World.ActorMap;
+			spatial.Targets.Clear();
+			for (var i = 0; i < f.Attack.Info.ScanInterval; i++)
+				f.Tick();
+			Assert.That(spatial.Searches, Is.EqualTo(f.Attack.Info.ScanInterval));
+			for (var i = 0; i < 10; i++)
+				((INotifyDamage)f.Attack).Damaged(f.Host, new AttackInfo { Attacker = f.Tank, Damage = new Damage(10) });
+			Assert.That(spatial.Searches, Is.EqualTo(f.Attack.Info.ScanInterval));
+			Assert.That(f.Attack.Stations[0].OpportunityTarget.Actor, Is.SameAs(f.Tank));
+		}
+
+		[Test]
+		public void IdleSharedTakeCoverStationScansOncePerIntervalAndHitsDoNotRescan()
+		{
+			var f = new Fixture(takeCover: true);
+			var extra = f.Create("rifle", f.Own, WPos.Zero);
+			foreach (var passenger in new[] { f.Rifle, f.Rocket, extra })
+				f.Enter(passenger);
+
+			f.Exit(f.Rifle);
+			f.Exit(f.Rocket);
+			var spatial = (SpatialIndex)(object)f.World.ActorMap;
+			spatial.Targets.Clear();
+			for (var i = 0; i < f.Attack.Info.ScanInterval; i++)
+				f.Tick();
+			Assert.That(spatial.Searches, Is.EqualTo(1));
+
+			var hit = new AttackInfo { Attacker = f.Infantry, Damage = new Damage(10) };
+			for (var i = 0; i < 10; i++)
+				((INotifyDamage)f.Attack).Damaged(f.Host, hit);
+
+			Assert.That(spatial.Searches, Is.EqualTo(1));
+			Assert.That(f.Attack.Stations[2].OpportunityTarget.Actor, Is.SameAs(f.Infantry));
+			f.Tick();
+			Assert.That(f.Recorder.Events.Count, Is.EqualTo(1));
+		}
+
+		[TestCase(false)]
+		[TestCase(true)]
+		public void SharedStationUsesCoveringConeForDirectAndOpportunityFire(bool direct)
+		{
+			var targetPosition = new WPos(2048, 0, 0);
+			var geometry = new[] { WVec.Zero, new WVec(0, 128, 0) };
+			var yaw = (targetPosition - (WPos.Zero + geometry[1])).Yaw;
+			var f = new Fixture(geometry, [new WAngle(64), new WAngle(64)], [yaw + new WAngle(512), yaw]);
+			var third = f.Create("rifle", f.Own, WPos.Zero);
+			foreach (var passenger in new[] { f.Rifle, f.Rocket, third })
+			{
+				f.Enter(passenger);
+				passenger.IsInWorld = false;
+			}
+
+			var target = Target.FromActor(f.Infantry);
+			Assert.That(f.Attack.CanFireFromPort(0, target), Is.False);
+			Assert.That(f.Attack.CanFireFromPort(1, target), Is.True);
+			Assert.That(f.Attack.CanFireFromPort(2, target), Is.True);
+			if (direct)
+			{
+				f.Host.ResolveOrder(new Order("Attack", f.Host, target, false));
+				f.Host.CurrentActivity.TickOuter(f.Host);
+			}
+
+			for (var i = 0; i < 3; i++)
+				f.Tick();
+
+			Assert.That(f.Recorder.Events.Count, Is.EqualTo(2));
+			Assert.That(third.CenterPosition, Is.EqualTo(f.Rocket.CenterPosition));
 		}
 		[Test]
 		public void HostOrdersBlockSubstitutionAndNewEntrantsInheritThenStopClears()
@@ -543,10 +660,15 @@ namespace OpenRA.Test
 			f.Tick(); Assert.That(f.Recorder.Events, Is.Empty);
 			((INotifyDamage)f.Attack).Damaged(f.Host, new AttackInfo { Attacker = f.Tank, Damage = new Damage(10) });
 			f.Tick(); Assert.That(f.Recorder.Events.Count, Is.EqualTo(2));
+			for (var i = 0; i < f.Attack.Info.ScanInterval; i++)
+				f.Tick();
+			Assert.That(f.Attack.Stations[0].OpportunityTarget.Actor, Is.SameAs(f.Tank));
 			f.Host.Trait<AutoTarget>().SetStance(f.Host, UnitStance.Defend);
 			f.Rifle.Trait<AutoTarget>().SetStance(f.Rifle, UnitStance.Defend);
 			f.Rocket.Trait<AutoTarget>().SetStance(f.Rocket, UnitStance.Defend);
 			((INotifyDamage)f.Attack).Damaged(f.Host, new AttackInfo { Attacker = f.Tank, Damage = new Damage(10) });
+			for (var i = 0; i < f.Attack.Info.ScanInterval; i++)
+				f.Tick();
 			Assert.That(f.Attack.Stations[0].OpportunityTarget.Actor, Is.SameAs(f.Infantry));
 			Assert.That(f.Attack.Stations[1].OpportunityTarget.Actor, Is.SameAs(f.Tank));
 		}
@@ -621,8 +743,8 @@ namespace OpenRA.Test
 			var next = f.Recreate(); var attack = next.Trait<AttackGarrisoned>();
 			Assert.That(attack.Stations.Select(s => s.Occupant), Is.EqualTo(new[] { f.Rifle, f.Rocket }));
 			Assert.That(f.Attack.Stations.All(s => s.Occupant == null), Is.True);
-			((ITick)attack).Tick(next);
-			((ITick)attack).Tick(next);
+			for (var i = 0; i < attack.Info.ScanInterval; i++)
+				((ITick)attack).Tick(next);
 			Assert.That(f.Recorder.Events, Is.Empty);
 			Assert.That(next.Trait<Recorder>().Events.Count, Is.EqualTo(2));
 		}

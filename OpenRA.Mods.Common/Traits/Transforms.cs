@@ -112,11 +112,15 @@ namespace OpenRA.Mods.Common.Traits
 			return AIUtils.ClearBlockersOrders(buildingInfo.Tiles(topLeft).ToList(), self.Owner, self);
 		}
 
-		public Activity GetTransformActivity()
+		public Activity GetTransformActivity() => GetTransformActivity(null);
+
+		Activity GetTransformActivity(CPos? requiredDeployCell, bool nativeRedeploy = false)
 		{
 			return new Transform(Info.IntoActor)
 			{
 				Offset = Info.Offset,
+				RequiredDeployCell = requiredDeployCell,
+				NativeYardRedeploy = nativeRedeploy,
 				Facing = Info.Facing,
 				Sounds = Info.TransformSounds,
 				Notification = Info.TransformNotification,
@@ -178,7 +182,15 @@ namespace OpenRA.Mods.Common.Traits
 
 		public void ResolveOrder(Actor self, Order order)
 		{
-			if (order.OrderString == "DeployTransform" && !IsTraitPaused && !IsTraitDisabled)
+			if (order.OrderString != "DeployTransform" || IsTraitPaused || IsTraitDisabled)
+				return;
+
+			// Bot expansions send an exact, serialized cell after the host validates arrival.
+			if (self.Owner.IsBot && order.Queued && order.ExtraData != 0 && order.TargetString == "yard_site_safe" && order.Target.Type == TargetType.Terrain)
+				self.QueueActivity(true, GetTransformActivity(self.World.Map.CellContaining(order.Target.CenterPosition)));
+			else if (order.Queued && order.TargetString == "native_yard_redeploy")
+				self.QueueActivity(true, GetTransformActivity(null, nativeRedeploy: true));
+			else
 				DeployTransform(order.Queued);
 		}
 	}

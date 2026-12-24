@@ -282,6 +282,8 @@ namespace OpenRA.Mods.Common.Traits
 		void INotifyTransform.OnTransform(Actor self) { }
 		void INotifyTransform.AfterTransform(Actor self) { }
 
+		// JIT-WARM-02: compiled fully at its first call (the first production queue), so its loops are not compiled again during play.
+		[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
 		public void CacheProducibles()
 		{
 			foreach (var a in Actor.World.Map.Rules.Actors.Values)

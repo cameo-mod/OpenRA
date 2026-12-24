@@ -29,10 +29,13 @@ namespace OpenRA.Mods.Common.Activities
 		readonly CPos targetCell;
 		readonly INotifyHarvestAction[] notifyHarvestActions;
 		readonly MoveCooldownHelper moveCooldownHelper;
+		bool claimAcquired;
 
 		public HarvestResource(Actor self, CPos targetCell)
 		{
 			ActivityType = ActivityType.Move;
+			// Check current ownership and region policy before an in-flight child moves again.
+			ChildHasPriority = false;
 			harv = self.Trait<Harvester>();
 			harvInfo = self.Info.TraitInfo<HarvesterInfo>();
 			facing = self.Trait<IFacing>();
@@ -47,14 +50,22 @@ namespace OpenRA.Mods.Common.Activities
 
 		protected override void OnFirstRun(Actor self)
 		{
-			// We can safely assume the claim is successful, since this is only called in the
-			// same actor-tick as the targetCell is selected. Therefore no other harvester
-			// would have been able to claim.
-			claimLayer.TryClaimCell(self, targetCell);
+			// The cell was selected in this same actor-tick, so a refusal is not expected.
+			// If it does happen, end without harvesting and leave the claims of other harvesters alone.
+			claimAcquired = claimLayer.TryClaimCell(self, targetCell);
 		}
 
 		public override bool Tick(Actor self)
 		{
+			if (!claimAcquired)
+				return true;
+
+			if (!IsCanceling && !harv.HarvestRegionAllows(self, targetCell))
+				Cancel(self, true);
+
+			if (!TickChild(self))
+				return false;
+
 			if (harv.IsTraitDisabled)
 				Cancel(self, true);
 
@@ -96,6 +107,9 @@ namespace OpenRA.Mods.Common.Activities
 				return true;
 
 			harv.AddResource(self, resource.Type);
+#if CAMEO_DEV_LOGGING
+			harv.DeliveryLogHarvested(self.Location, resource.Type);
+#endif
 
 			foreach (var t in notifyHarvestActions)
 				t.Harvested(self, resource.Type);
@@ -106,6 +120,21 @@ namespace OpenRA.Mods.Common.Activities
 
 		protected override void OnLastRun(Actor self)
 		{
+			ReleaseClaim(self);
+		}
+
+		// OnLastRun is skipped when the actor is disposed.
+		protected override void OnActorDispose(Actor self)
+		{
+			ReleaseClaim(self);
+		}
+
+		void ReleaseClaim(Actor self)
+		{
+			if (!claimAcquired)
+				return;
+
+			claimAcquired = false;
 			claimLayer.RemoveClaim(self);
 		}
 
@@ -116,6 +145,10 @@ namespace OpenRA.Mods.Common.Activities
 
 			base.Cancel(self, keepQueue);
 		}
+
+#if CAMEO_DEV_LOGGING
+		internal CPos DeliveryLogTargetCell => targetCell;
+#endif
 
 		public override IEnumerable<TargetLineNode> TargetLineNodes(Actor self)
 		{

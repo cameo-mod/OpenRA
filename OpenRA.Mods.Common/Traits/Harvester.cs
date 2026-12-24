@@ -88,10 +88,12 @@ namespace OpenRA.Mods.Common.Traits
 		}
 	}
 
-	public class Harvester : DockClientBase<HarvesterInfo>, IIssueOrder, IResolveOrder, IOrderVoice,
+	public partial class Harvester : DockClientBase<HarvesterInfo>, IIssueOrder, IResolveOrder, IOrderVoice,
 		ISpeedModifier, ISync, INotifyCreated
 	{
 		Mobile mobile;
+		Player harvestRegionOwner;
+		IHarvestRegionPolicy harvestRegionPolicy;
 		readonly IResourceLayer resourceLayer;
 		readonly ResourceClaimLayer claimLayer;
 		readonly IStoresResources[] storesResources;
@@ -187,7 +189,16 @@ namespace OpenRA.Mods.Common.Traits
 				foreach (var c in sr.Contents)
 				{
 					var count = Math.Min(c.Value, Info.BaleUnloadAmount);
+#if CAMEO_DEV_LOGGING
+					var delivery = DeliveryLogObserver();
+					var recipient = delivery == null ? null : hostActor.Owner.PlayerActor.TraitOrDefault<PlayerResources>();
+					var earned = recipient?.Earned ?? 0;
+#endif
 					var accepted = acceptResources.AcceptResources(hostActor, c.Key, count);
+#if CAMEO_DEV_LOGGING
+					if (accepted > 0)
+						delivery?.Unloaded(self, hostActor, c.Key, accepted, Math.Max(0, (recipient?.Earned ?? 0) - earned));
+#endif
 					if (accepted == 0)
 						continue;
 
@@ -258,6 +269,24 @@ namespace OpenRA.Mods.Common.Traits
 			return null;
 		}
 
+		internal IHarvestRegionPolicy HarvestRegionPolicy(Actor self)
+		{
+			if (self.Owner != harvestRegionOwner)
+			{
+				harvestRegionOwner = self.Owner;
+				harvestRegionPolicy = harvestRegionOwner.IsBot
+					? harvestRegionOwner.PlayerActor.TraitOrDefault<IHarvestRegionPolicy>() : null;
+			}
+
+			return harvestRegionPolicy?.ActiveFor(self) == true ? harvestRegionPolicy : null;
+		}
+
+		internal bool HarvestRegionAllows(Actor self, CPos cell)
+		{
+			var policy = HarvestRegionPolicy(self);
+			return policy == null || policy.Allows(self, cell);
+		}
+
 		void IResolveOrder.ResolveOrder(Actor self, Order order)
 		{
 			if (order.OrderString == "Harvest" && mobile != null)
@@ -266,8 +295,11 @@ namespace OpenRA.Mods.Common.Traits
 				if (order.Target.Type != TargetType.Invalid)
 				{
 					// Find the nearest claimable cell to the order location (useful for group-select harvest):
+					// Only ask here: the claim itself is taken when the harvesting starts, so a queued or cancelled order holds none.
 					var cell = self.World.Map.CellContaining(order.Target.CenterPosition);
-					loc = mobile.NearestCell(cell, p => mobile.CanEnterCell(p) && claimLayer.TryClaimCell(self, p), 1, 6);
+					var policy = HarvestRegionPolicy(self);
+					loc = mobile.NearestCell(cell, p => mobile.CanEnterCell(p) && claimLayer.CanClaimCell(self, p)
+						&& (policy == null || policy.Allows(self, p)), 1, 6);
 				}
 				else
 				{

@@ -141,7 +141,7 @@ namespace OpenRA.Graphics
 		void GenerateRenderables()
 		{
 			foreach (var actor in onScreenActors)
-				renderablesBuffer.AddRange(actor.Render(this));
+				actor.AppendRenderables(this, renderablesBuffer);
 
 			renderablesBuffer.AddRange(World.WorldActor.Render(this));
 

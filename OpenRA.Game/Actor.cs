@@ -210,6 +210,8 @@ namespace OpenRA
 			}
 		}
 
+		// JIT-WARM-02: compiled fully at its first call (world load), so its loops are not compiled again during play.
+		[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
 		internal void Initialize(bool addToWorld = true)
 		{
 			created = true;
@@ -303,6 +305,21 @@ namespace OpenRA
 			foreach (var modifier in renderModifiers)
 				modifiedRenderables = modifier.ModifyRender(this, wr, modifiedRenderables);
 			return modifiedRenderables;
+		}
+
+		internal void AppendRenderables(WorldRenderer wr, List<IRenderable> destination)
+		{
+			// Run every modifier. Only flatten the exact original stream, never a wrapper.
+			var result = Render(wr);
+			if (!ReferenceEquals(result, renderables))
+			{
+				destination.AddRange(result);
+				return;
+			}
+
+			foreach (var render in renders)
+				foreach (var item in render.Render(this, wr))
+					destination.Add(item);
 		}
 
 		IEnumerable<IRenderable> Renderables(WorldRenderer wr)

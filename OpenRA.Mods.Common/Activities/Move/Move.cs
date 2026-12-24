@@ -52,6 +52,10 @@ namespace OpenRA.Mods.Common.Activities
 		// To work around queued activity issues while minimizing changes to legacy behaviour
 		readonly bool evaluateNearestMovableCell;
 
+		// The controller may retain this live leg when a yard falls. The list is destination-first.
+		internal IReadOnlyList<CPos> RemainingPathTo(CPos? target = null) =>
+			!IsCanceling && (!target.HasValue || destination == target) && path is { Count: > 0 } ? path : null;
+
 		// Scriptable move order
 		// Ignores lane bias
 		public Move(Actor self, CPos destination, Color? targetLineColor = null)

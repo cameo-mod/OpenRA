@@ -341,7 +341,7 @@ namespace OpenRA.Mods.Common.Traits
 		/// <summary>Read-only station scan using this occupant's priorities and selected arms.
 		/// The station owns its synchronized cadence; this does not touch nextScanTime or RNG.</summary>
 		public Target ScanForTarget(Actor origin, IReadOnlyList<Armament> stationArmaments,
-			Func<Target, bool> canFire, bool targetFrozenActors = false, WDist extraRange = default, Func<Armament, Target, bool> armFilter = null)
+			Func<Target, bool> canFire, bool targetFrozenActors = false, WDist extraRange = default, Func<Armament, Target, bool> armFilter = null, IReadOnlyList<Target> snapshot = null)
 		{
 			if (IsTraitDisabled || Stance < UnitStance.Defend || stationArmaments.Count == 0)
 				return Target.Invalid;
@@ -356,7 +356,7 @@ namespace OpenRA.Mods.Common.Traits
 					range = armament.MaxRange();
 			}
 			return stances == PlayerRelationship.None ? Target.Invalid
-				: ChooseTarget(origin, null, stances, range + extraRange, false, false, stationArmaments, canFire, targetFrozenActors, armFilter);
+				: ChooseTarget(origin, null, stances, range + extraRange, false, false, stationArmaments, canFire, targetFrozenActors, armFilter, snapshot);
 		}
 
 		/// <summary>Visible, currently reachable weapon targets, without overrides or RNG.</summary>
@@ -402,7 +402,7 @@ namespace OpenRA.Mods.Common.Traits
 		}
 
 		Target ChooseTarget(Actor self, AttackBase ab, PlayerRelationship attackStances, WDist scanRange, bool allowMove, bool allowTurn,
-			IReadOnlyList<Armament> stationArmaments = null, Func<Target, bool> canFire = null, bool targetFrozenActors = false, Func<Armament, Target, bool> armFilter = null)
+			IReadOnlyList<Armament> stationArmaments = null, Func<Target, bool> canFire = null, bool targetFrozenActors = false, Func<Armament, Target, bool> armFilter = null, IReadOnlyList<Target> snapshot = null)
 		{
 			var chosenTarget = Target.Invalid;
 			var chosenTargetPriority = int.MinValue;
@@ -416,10 +416,10 @@ namespace OpenRA.Mods.Common.Traits
 			if (activePriorities.Count == 0 || self.Owner == null)
 				return Target.Invalid;
 
-			var targetsInRange = self.World.FindActorsInCircle(self.CenterPosition, scanRange)
+			IEnumerable<Target> targetsInRange = snapshot ?? self.World.FindActorsInCircle(self.CenterPosition, scanRange)
 				.Select(Target.FromActor);
 
-			if (!Info.DynamicWeaponPriority && (allowMove || targetFrozenActors || ab?.Info.TargetFrozenActors == true))
+			if (snapshot == null && !Info.DynamicWeaponPriority && (allowMove || targetFrozenActors || ab?.Info.TargetFrozenActors == true))
 				targetsInRange = targetsInRange
 					.Concat(self.Owner.FrozenActorLayer.FrozenActorsInCircle(self.World, self.CenterPosition, scanRange)
 					.Select(Target.FromFrozenActor));

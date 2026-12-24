@@ -44,7 +44,7 @@ namespace OpenRA.Graphics
 	{
 		public readonly string TileSet;
 		readonly ModData modData;
-		readonly IReadOnlyDictionary<string, IReadOnlyDictionary<string, ISpriteSequence>> images;
+		readonly Dictionary<string, IReadOnlyDictionary<string, ISpriteSequence>> images;
 		public SpriteCache SpriteCache { get; }
 
 		public SequenceSet(IReadOnlyFileSystem fileSystem, ModData modData, string tileSet, MiniYaml additionalSequences)
@@ -90,7 +90,7 @@ namespace OpenRA.Graphics
 			return sequences.Keys;
 		}
 
-		IReadOnlyDictionary<string, IReadOnlyDictionary<string, ISpriteSequence>> Load(IReadOnlyFileSystem fileSystem, MiniYaml additionalSequences)
+		Dictionary<string, IReadOnlyDictionary<string, ISpriteSequence>> Load(IReadOnlyFileSystem fileSystem, MiniYaml additionalSequences)
 		{
 			var nodes = MiniYaml.Load(fileSystem, modData.Manifest.Sequences, additionalSequences);
 			var images = new Dictionary<string, IReadOnlyDictionary<string, ISpriteSequence>>();
@@ -118,6 +118,11 @@ namespace OpenRA.Graphics
 		public void Dispose()
 		{
 			SpriteCache.Dispose();
+
+			// A disposed world can still hold its map. Release the per-map sequence graph,
+			// leaving shared sheet ownership with the sprite cache pool.
+			images.Clear();
+			images.TrimExcess();
 		}
 	}
 }

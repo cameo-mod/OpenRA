@@ -32,6 +32,10 @@ namespace OpenRA.Mods.Common.Activities
 		bool hasDeliveredLoad;
 		bool hasHarvestedCell;
 		bool hasWaited;
+		bool parkedForRegion;
+		IHarvestRegionPolicy failedPolicy;
+		int failedPolicyRevision;
+		long nextPolicySearchTick;
 
 		public bool LastSearchFailed { get; private set; }
 
@@ -92,8 +96,21 @@ namespace OpenRA.Mods.Common.Activities
 				hasDeliveredLoad = true;
 			}
 
-			// After a failed search, wait and sit still for a bit before searching again.
-			if (LastSearchFailed && !hasWaited)
+			var policy = harv.HarvestRegionPolicy(self);
+			var waitingForRegion = LastSearchFailed && harv.IsEmpty && (policy != null || failedPolicy != null);
+			if (waitingForRegion)
+			{
+				var cooldownResult = moveCooldownHelper.Tick(false);
+				if (cooldownResult != null)
+					return cooldownResult.Value;
+
+				// A changed policy (including one removed or replaced on capture) wakes parked harvesters.
+				// A slow retry still finds regrowth or cells freed by other harvesters.
+				if (policy != null && policy == failedPolicy && policy.Revision == failedPolicyRevision
+					&& self.World.WorldTick < nextPolicySearchTick)
+					return false;
+			}
+			else if (LastSearchFailed && !hasWaited)
 			{
 				QueueChild(new Wait(harv.Info.WaitDuration));
 				hasWaited = true;
@@ -104,13 +121,13 @@ namespace OpenRA.Mods.Common.Activities
 
 			// Scan for resources. If no resources are found near the current field, search near the refinery
 			// instead. If that doesn't help, give up for now.
-			var closestHarvestableCell = ClosestHarvestablePos(self);
+			var closestHarvestableCell = ClosestHarvestablePos(self, policy);
 			if (!closestHarvestableCell.HasValue)
 			{
 				if (lastHarvestedCell != null)
 				{
 					lastHarvestedCell = null; // Forces search from backup position.
-					closestHarvestableCell = ClosestHarvestablePos(self);
+					closestHarvestableCell = ClosestHarvestablePos(self, policy);
 					LastSearchFailed = !closestHarvestableCell.HasValue;
 				}
 				else
@@ -119,9 +136,16 @@ namespace OpenRA.Mods.Common.Activities
 			else
 				LastSearchFailed = false;
 
-			var result = moveCooldownHelper.Tick(false);
+			var result = waitingForRegion ? null : moveCooldownHelper.Tick(false);
 			if (result != null)
 				return result.Value;
+
+			failedPolicy = LastSearchFailed && harv.IsEmpty ? policy : null;
+			if (failedPolicy != null)
+			{
+				failedPolicyRevision = failedPolicy.Revision;
+				nextPolicySearchTick = self.World.WorldTick + 10L * System.Math.Max(1, harv.Info.WaitDuration);
+			}
 
 			// If no harvestable position could be found and we are at the refinery, get out of the way
 			// of the refinery entrance.
@@ -131,12 +155,16 @@ namespace OpenRA.Mods.Common.Activities
 				if (lastproc != null)
 				{
 					var deliveryLoc = self.World.Map.CellContaining(lastproc.DockPosition);
-					if (self.Location == deliveryLoc && harv.IsEmpty)
+					if (harv.IsEmpty && (self.Location == deliveryLoc || policy != null && !parkedForRegion))
 					{
 						var unblockCell = deliveryLoc + harv.Info.UnblockCell;
 						var moveTo = mobile.NearestMoveableCell(unblockCell, 1, 5);
-						moveCooldownHelper.NotifyMoveQueued();
-						QueueChild(mobile.MoveTo(moveTo, 1));
+						parkedForRegion = policy != null;
+						if (policy == null || policy.Allows(self, moveTo))
+						{
+							moveCooldownHelper.NotifyMoveQueued();
+							QueueChild(mobile.MoveTo(moveTo, 1));
+						}
 					}
 				}
 
@@ -145,6 +173,7 @@ namespace OpenRA.Mods.Common.Activities
 
 			// If we get here, our search for resources was successful. Commence harvesting.
 			moveCooldownHelper.NotifyMoveQueued();
+			parkedForRegion = false;
 			QueueChild(new HarvestResource(self, closestHarvestableCell.Value));
 			lastHarvestedCell = closestHarvestableCell.Value;
 			hasHarvestedCell = true;
@@ -155,17 +184,17 @@ namespace OpenRA.Mods.Common.Activities
 		/// Finds the closest harvestable pos between the current position of the harvester
 		/// and the last order location.
 		/// </summary>
-		CPos? ClosestHarvestablePos(Actor self)
+		CPos? ClosestHarvestablePos(Actor self, IHarvestRegionPolicy policy)
 		{
 			// Harvesters should respect an explicit harvest order instead of harvesting the current cell.
 			if (orderLocation == null)
 			{
-				if (harv.CanHarvestCell(self.Location) && claimLayer.CanClaimCell(self, self.Location))
+				if (harv.CanHarvestCell(self.Location) && (policy == null || policy.Allows(self, self.Location)) && claimLayer.CanClaimCell(self, self.Location))
 					return self.Location;
 			}
 			else
 			{
-				if (harv.CanHarvestCell(orderLocation.Value) && claimLayer.CanClaimCell(self, orderLocation.Value))
+				if (harv.CanHarvestCell(orderLocation.Value) && (policy == null || policy.Allows(self, orderLocation.Value)) && claimLayer.CanClaimCell(self, orderLocation.Value))
 					return orderLocation;
 
 				orderLocation = null;
@@ -201,7 +230,7 @@ namespace OpenRA.Mods.Common.Activities
 				self,
 				[searchFromLoc, self.Location],
 				loc =>
-					harv.CanHarvestCell(loc) &&
+					harv.CanHarvestCell(loc) && (policy == null || policy.Allows(self, loc)) &&
 					claimLayer.CanClaimCell(self, loc),
 				BlockedByActor.Stationary,
 				loc =>

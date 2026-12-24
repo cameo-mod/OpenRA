@@ -46,6 +46,8 @@ namespace OpenRA.Mods.Common.Traits
 
 			if (claimers == null)
 				claimByCell.Add(cell, claimers = []);
+
+			claimers.Add(claimer);
 			claimByActor[claimer] = cell;
 			return true;
 		}
@@ -55,8 +57,15 @@ namespace OpenRA.Mods.Common.Traits
 		/// </summary>
 		public bool CanClaimCell(Actor claimer, CPos cell)
 		{
-			return !claimByCell.TryGetValue(cell, out var claimers) ||
-				!claimers.Any(c => c != claimer && !c.IsDead && claimer.Owner.IsAlliedWith(c.Owner));
+			if (!claimByCell.TryGetValue(cell, out var claimers))
+				return true;
+
+			// PERF: Runs once per cell of a resource search, so avoid the closure of a LINQ query.
+			foreach (var c in claimers)
+				if (c != claimer && !c.IsDead && claimer.Owner.IsAlliedWith(c.Owner))
+					return false;
+
+			return true;
 		}
 
 		/// <summary>
