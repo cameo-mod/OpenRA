@@ -14,6 +14,7 @@ using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
+using OpenRA.Mods.Common.Activities;
 using OpenRA.Support;
 using OpenRA.Traits;
 
@@ -833,10 +834,17 @@ namespace OpenRA.Mods.Common.Traits
 				unitBuilder.RequestUnitProduction(bot, mcvType);
 		}
 
+		// Hovering MCVs keep FlyIdle while waiting for orders. Only accept stationary hover
+		// with no pending or child activity; other aircraft may circle during FlyIdle.
+		static bool IsIdleHover(Actor actor) =>
+			actor.CurrentActivity is FlyIdle { NextActivity: null, ChildActivity: null, IsCanceling: false } &&
+			actor.TraitOrDefault<Aircraft>()?.Info is { CanHover: true, IdleSpeed: <= 0 };
+
 		void DeployMcvs(IBot bot, bool chooseLocation)
 		{
 			var newMCVs = world.ActorsHavingTrait<Transforms>()
-				.Where(a => a.Owner == player && a.IsIdle && Info.McvTypes.Contains(a.Info.Name));
+				.Where(a => (a.Owner == player && a.IsIdle && Info.McvTypes.Contains(a.Info.Name)) ||
+					(a.Owner == player && Info.McvTypes.Contains(a.Info.Name) && IsIdleHover(a)));
 
 			foreach (var mcv in newMCVs)
 				DeployMcv(bot, mcv, chooseLocation);
