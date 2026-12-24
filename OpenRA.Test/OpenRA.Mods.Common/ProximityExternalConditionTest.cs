@@ -37,8 +37,13 @@ namespace OpenRA.Test
 			(CPos Cell, SubCell SubCell)[] IOccupySpace.OccupiedCells() => [];
 		}
 
-		static void SetField(object target, string name, object value) =>
-			target.GetType().GetField(name, Flags).SetValue(target, value);
+		static void SetField(object target, string name, object value)
+		{
+			// World's settable members are auto-properties (LEAK_CUT_01), so fall back to the backing field.
+			var field = target.GetType().GetField(name, Flags) ?? target.GetType().GetField($"<{name}>k__BackingField", Flags);
+			Assert.That(field, Is.Not.Null, $"{target.GetType().Name}.{name}");
+			field.SetValue(target, value);
+		}
 
 		static (Actor Source, Actor Target) CallbackActors(WPos position)
 		{

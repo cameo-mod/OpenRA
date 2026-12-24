@@ -62,7 +62,9 @@ namespace OpenRA.Test
 		{
 			for (var t = type; t != null; t = t.BaseType)
 			{
-				var f = t.GetField(name, Flags | BindingFlags.DeclaredOnly);
+				// World's settable members are auto-properties (LEAK_CUT_01), so fall back to the backing field.
+				var f = t.GetField(name, Flags | BindingFlags.DeclaredOnly)
+					?? t.GetField($"<{name}>k__BackingField", Flags | BindingFlags.DeclaredOnly);
 				if (f != null)
 					return f;
 			}

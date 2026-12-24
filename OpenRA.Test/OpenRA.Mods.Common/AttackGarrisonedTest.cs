@@ -33,8 +33,15 @@ namespace OpenRA.Test
 	[TestFixture]
 	public sealed class AttackGarrisonedTest
 	{
-		static void Set(object obj, string name, object value) => obj.GetType().GetField(name,
-			BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).SetValue(obj, value);
+		static void Set(object obj, string name, object value)
+		{
+			// World's settable members are auto-properties (LEAK_CUT_01), so fall back to the backing field.
+			const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+			var field = obj.GetType().GetField(name, flags) ?? obj.GetType().GetField($"<{name}>k__BackingField", flags);
+			Assert.That(field, Is.Not.Null, $"{obj.GetType().Name}.{name}");
+			field.SetValue(obj, value);
+		}
+
 		static T Info<T>(params (string Key, object Value)[] fields) where T : new()
 		{
 			var info = new T();
