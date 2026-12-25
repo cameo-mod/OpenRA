@@ -9,6 +9,7 @@
  */
 #endregion
 
+using System;
 using System.IO;
 using System.Numerics;
 using OpenRA.Graphics;
@@ -31,7 +32,7 @@ namespace OpenRA.Mods.Common.SpriteLoaders
 			public readonly uint FileOffset;
 			public readonly byte Format;
 
-			public ShpTSFrame(Stream s, Size frameSize)
+			public ShpTSFrame(Stream s, Size frameSize, ref byte[] scanline)
 			{
 				var x = s.ReadUInt16();
 				var y = s.ReadUInt16();
@@ -70,7 +71,11 @@ namespace OpenRA.Mods.Common.SpriteLoaders
 					for (var j = 0; j < height; j++)
 					{
 						var length = s.ReadUInt16() - 2;
-						RLEZerosCompression.DecodeInto(s.ReadBytes(length), Data, dataWidth * j);
+						if (length > scanline.Length)
+							scanline = new byte[BitOperations.RoundUpToPowerOf2((uint)length)];
+
+						s.ReadBytes(scanline, 0, length);
+						RLEZerosCompression.DecodeInto(scanline.AsSpan(0, length), Data, dataWidth * j);
 					}
 				}
 				else
@@ -139,9 +144,12 @@ namespace OpenRA.Mods.Common.SpriteLoaders
 			var size = new Size(width, height);
 			var frameCount = s.ReadUInt16();
 
+			// A compressed row is consumed before the next one is read. Share scratch
+			// space across frames in this file, never between parallel decoders.
+			byte[] scanline = [];
 			var frames = new ShpTSFrame[frameCount];
 			for (var i = 0; i < frames.Length; i++)
-				frames[i] = new ShpTSFrame(s, size);
+				frames[i] = new ShpTSFrame(s, size, ref scanline);
 
 			s.Position = start;
 			return frames;
