@@ -18,14 +18,19 @@ namespace OpenRA.Mods.Common.FileFormats
 	{
 		public static void DecodeInto(byte[] src, byte[] dest, int destIndex)
 		{
-			var r = new FastByteReader(src);
+			ArgumentNullException.ThrowIfNull(src);
+			DecodeInto(src.AsSpan(), dest, destIndex);
+		}
 
-			while (!r.Done())
+		internal static void DecodeInto(ReadOnlySpan<byte> src, byte[] dest, int destIndex)
+		{
+			var i = 0;
+			while (i < src.Length)
 			{
-				var cmd = r.ReadByte();
+				var cmd = src[i++];
 				if (cmd == 0)
 				{
-					var count = r.ReadByte();
+					var count = src[i++];
 					Array.Clear(dest, destIndex, count);
 					destIndex += count;
 				}
