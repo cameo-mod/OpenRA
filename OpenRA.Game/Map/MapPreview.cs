@@ -69,13 +69,36 @@ namespace OpenRA
 
 	/// <summary>
 	/// MAP-RULES-LOAD-01: what the maps of one scan share while their custom rules are read: the mod-only part of the rules merge,
-	/// and one ActorInfo per resolved world or player node. A local of MapCache.LoadMaps: nothing is kept after the scan, nothing is
-	/// written to disk, and a map loaded later (in the menu or in a game) does not use it.
+	/// one ActorInfo per resolved world or player node and the unchanged trait definitions within those previews.
+	/// The caches are local to MapCache.LoadMaps. No entry is written to disk or used to load game rules.
 	/// </summary>
 	public sealed class MapRulesPass
 	{
+		sealed class PreviewActors
+		{
+			public readonly ConditionalWeakTable<MiniYaml, ActorInfo> Actors = new();
+			readonly ConditionalWeakTable<MiniYamlNode, TraitInfo> traits = new();
+
+			public TraitInfo LoadTrait(ObjectCreator creator, MiniYamlNode node)
+			{
+				// A map can override one trait and keep hundreds of unchanged siblings. Only reuse the
+				// exact resolved node, including its key (@instance), never equal text or a shared value.
+				if (traits.TryGetValue(node, out var trait))
+					return trait;
+
+				trait = ActorInfo.LoadTraitInfo(creator, node.Key, node.Value);
+
+				// Keep callbacks that can see lobby or server state local to their preview actor.
+				if (trait is not (null or ILobbyOptions or IBotInfo or ICreatePlayersInfo or IAssignSpawnPointsInfo))
+					traits.Add(node, trait);
+
+				return trait;
+			}
+		}
+
 		readonly Lock sync = new();
-		readonly ConditionalWeakTable<MiniYaml, ActorInfo> actors = new();
+		readonly PreviewActors world = new();
+		readonly PreviewActors player = new();
 		MiniYamlNode[][] prefixRules;
 		MiniYaml.MergePrefix prefix;
 		bool prefixTried;
@@ -137,7 +160,8 @@ namespace OpenRA
 		{
 			lock (sync)
 			{
-				if (actors.TryGetValue(node, out var info))
+				var previews = name == "world" ? world : player;
+				if (previews.Actors.TryGetValue(node, out var info))
 				{
 #if CAMEO_DEV_LOGGING
 					DevActorsShared++;
@@ -145,8 +169,8 @@ namespace OpenRA
 					return info;
 				}
 
-				info = new ActorInfo(creator, name, node);
-				actors.Add(node, info);
+				info = new ActorInfo(creator, name, node, previews.LoadTrait);
+				previews.Actors.Add(node, info);
 #if CAMEO_DEV_LOGGING
 				DevActorsBuilt++;
 #endif
