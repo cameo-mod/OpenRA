@@ -28,6 +28,10 @@ namespace OpenRA.Graphics
 		public readonly Size Size;
 		public readonly SheetType Type;
 
+		// Indexed sprites occupy individual channels of a four-byte texel. The atlas has
+		// the same capacity as a BGRA sheet even when some channels are unused.
+		internal long TextureBytes => 4L * Size.Width * Size.Height;
+
 		public byte[] GetData()
 		{
 			CreateBuffer();

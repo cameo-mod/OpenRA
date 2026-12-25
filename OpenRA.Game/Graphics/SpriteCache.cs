@@ -471,8 +471,7 @@ namespace OpenRA.Graphics
 				foreach (var s in sb.AllSheets)
 				{
 					sheetCount++;
-					var bytesPerPixel = sb.Type == SheetType.BGRA ? 4 : 1;
-					totalBytes += (long)s.Size.Width * s.Size.Height * bytesPerPixel;
+					totalBytes += s.TextureBytes;
 				}
 			}
 
