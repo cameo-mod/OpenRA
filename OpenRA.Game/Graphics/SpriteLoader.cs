@@ -9,6 +9,7 @@
  */
 #endregion
 
+using System;
 using System.IO;
 using System.Numerics;
 using OpenRA.FileSystem;
@@ -73,6 +74,17 @@ namespace OpenRA.Graphics
 		Vector2 Offset { get; }
 		byte[] Data { get; }
 		bool DisableExportPadding { get; }
+	}
+
+	/// <summary>Optional access to a frame stored as part of a larger image.</summary>
+	public interface IStridedSpriteFrame : ISpriteFrame
+	{
+		/// <summary>
+		/// Starts at the first pixel. Skip rowPadding additional bytes between rows.
+		/// Padding can include pixels belonging to neighboring frames. The returned
+		/// view reflects earlier writes to Data. Do not mutate Data during an upload.
+		/// </summary>
+		ReadOnlySpan<byte> GetPixelData(out int rowPadding);
 	}
 
 	public class FrameCache
