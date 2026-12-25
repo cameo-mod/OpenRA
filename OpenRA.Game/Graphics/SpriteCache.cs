@@ -292,6 +292,17 @@ namespace OpenRA.Graphics
 					overlayFiles++;
 			}
 
+			// Reuse the largest wave buffers. Clear frame references before decoding the next wave.
+			var pendingResolve = new List<(
+				string Filename,
+				SpriteSourceId? PoolSource,
+				int FrameIndex,
+				bool Premultiplied,
+				object CacheKey,
+				ISpriteFrame Frame,
+				Sprite[] SpritesForToken)>();
+			long[] packingOrder = [];
+
 			// Load in bounded waves: decode, resolve and pack MaxFilesPerWave files at a time so the
 			// decoded frame corpus (the dominant transient allocation during loading) stays a small
 			// fraction of the whole sprite set instead of being held until every file is decoded.
@@ -342,15 +353,6 @@ namespace OpenRA.Graphics
 					while (!phase1.Wait(2000))
 						modData?.LoadScreen?.Display();
 				}
-
-				var pendingResolve = new List<(
-					string Filename,
-					SpriteSourceId? PoolSource,
-					int FrameIndex,
-					bool Premultiplied,
-					object CacheKey,
-					ISpriteFrame Frame,
-					Sprite[] SpritesForToken)>();
 
 				// Phase A2: serial post-processing — builds pendingResolve from the parallel-decoded frames.
 				for (var i = waveStart; i < waveEnd; i++)
@@ -412,10 +414,6 @@ namespace OpenRA.Graphics
 				// Release this wave's decoded frames for collection before the next wave decodes.
 				fileFrames.Clear();
 
-				// When the sheet builder is adding sprites, it reserves height for the tallest sprite seen along the row.
-				// We can achieve better sheet packing by keeping sprites with similar heights together.
-				var orderedPendingResolve = pendingResolve.OrderBy(x => x.Frame.Size.Height);
-
 				using (new Support.PerfTimer($"LoadReservations.BuildSheets (wave {pendingResolve.Count} sprites)"))
 				{
 					// When borrowing builders, start a fresh sheet for this session so we don't try to
@@ -428,19 +426,22 @@ namespace OpenRA.Graphics
 						sessionStarted = true;
 					}
 
-					foreach (var (filename, poolSource, frameIndex, premultiplied, cacheKey, frame, spritesForToken) in orderedPendingResolve)
-					{
-						Sprite Pack()
-						{
-							var sheetBuilder = SheetBuilders[SheetBuilder.FrameTypeToSheetType(frame.Type)];
-							return sheetBuilder.Add(frame, premultiplied);
-						}
+					// Sort compact keys instead of copying every pending record into an OrderBy buffer.
+					// The original index breaks height ties, preserving atlas positions and first-wins cache keys.
+					if (packingOrder.Length < pendingResolve.Count)
+						packingOrder = new long[pendingResolve.Count];
 
-						// Premultiplied and non-premultiplied sprites must be cached separately
-						// to cover the case where the same image is requested in both versions.
+					for (var i = 0; i < pendingResolve.Count; i++)
+						packingOrder[i] = ((long)pendingResolve[i].Frame.Size.Height << 32) | (uint)i;
+
+					Array.Sort(packingOrder, 0, pendingResolve.Count);
+					for (var i = 0; i < pendingResolve.Count; i++)
+					{
+						var (filename, poolSource, frameIndex, premultiplied, cacheKey, frame, spritesForToken) =
+							pendingResolve[unchecked((int)packingOrder[i])];
 						var packed = poolSource.HasValue
-							? pool.ResolvedSprites.GetOrAdd((poolSource.Value, frameIndex, premultiplied, cacheKey), _ => Pack())
-							: localSprites.GetOrAdd((filename, frameIndex, premultiplied, cacheKey), _ => Pack());
+							? GetOrPackSprite(pool.ResolvedSprites, (poolSource.Value, frameIndex, premultiplied, cacheKey), frame, premultiplied)
+							: GetOrPackSprite(localSprites, (filename, frameIndex, premultiplied, cacheKey), frame, premultiplied);
 
 						// A new sheet joins this load's session; a sprite another load packed keeps its session in use.
 						// Sprites that bypass the pool sit on the same shared sheets, so they are counted too.
@@ -452,6 +453,7 @@ namespace OpenRA.Graphics
 				}
 
 				spritesPacked += pendingResolve.Count;
+				pendingResolve.Clear();
 			}
 
 			foreach (var sb in SheetBuilders.Values)
@@ -482,12 +484,27 @@ namespace OpenRA.Graphics
 					$"dropped sessions={droppedSessions} ({droppedBytes / (1024 * 1024)} MiB)" : ""));
 		}
 
+		// The packing loop visits every requested frame, including duplicates. Avoid a capturing factory per lookup.
+		Sprite GetOrPackSprite<TKey>(Dictionary<TKey, Sprite> cache, TKey key, ISpriteFrame frame, bool premultiplied)
+		{
+			if (!cache.TryGetValue(key, out var sprite))
+			{
+				var builder = SheetBuilders[SheetBuilder.FrameTypeToSheetType(frame.Type)];
+				sprite = builder.Add(frame, premultiplied);
+				cache.Add(key, sprite);
+			}
+
+			return sprite;
+		}
+
 		public Sprite[] ResolveSprites(int token)
 		{
 			if (!resolvedSprites.Remove(token, out var resolved))
 				throw new InvalidOperationException($"{nameof(token)} {token} has either already been resolved, or was never reserved via {nameof(ReserveSprites)}");
 
-			resolvedSprites.TrimExcess();
+			// Reclaim the table once, after the last token, instead of repeatedly rehashing live entries.
+			if (resolvedSprites.Count == 0)
+				resolvedSprites.TrimExcess();
 
 			if (missingFiles.TryGetValue(token, out var r))
 				throw new FileNotFoundException($"{r.Location}: {r.Filename} not found", r.Filename);

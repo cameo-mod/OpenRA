@@ -101,23 +101,24 @@ namespace OpenRA.Test
 
 		sealed class FakeFrame : ISpriteFrame
 		{
-			public FakeFrame(byte value) { Data = [value]; }
+			public FakeFrame(byte value, int height = 1) { Data = Enumerable.Repeat(value, height).ToArray(); }
 
 			public SpriteFrameType Type => SpriteFrameType.Indexed8;
-			public Size Size => new(1, 1);
-			public Size FrameSize => new(1, 1);
+			public Size Size => new(1, Data.Length);
+			public Size FrameSize => Size;
 			public Vector2 Offset => Vector2.Zero;
 			public byte[] Data { get; }
 			public bool DisableExportPadding => false;
 		}
 
-		// One 1x1 frame per byte of the file; the pixel is that byte.
+		// One frame per byte. The taller final wave exposes stale entries in a reused sort buffer.
 		sealed class FakeLoader : ISpriteLoader
 		{
 			public bool TryParseSprite(Stream s, string filename, out ISpriteFrame[] frames, out TypeDictionary metadata)
 			{
 				metadata = null;
-				frames = s.ReadAllBytes().Select(b => (ISpriteFrame)new FakeFrame(b)).ToArray();
+				var height = filename == "tall.shp" ? 2 : 1;
+				frames = s.ReadAllBytes().Select(b => (ISpriteFrame)new FakeFrame(b, height)).ToArray();
 				return true;
 			}
 		}
@@ -146,6 +147,55 @@ namespace OpenRA.Test
 				cache.LoadReservations(null, mapLoad);
 				return tokens.Select(cache.ResolveSprites).ToArray();
 			}
+		}
+
+		[TestCase(true)]
+		[TestCase(false)]
+		public void PacksByHeightThenReservationOrder(bool pooled)
+		{
+			static ISpriteFrame VaryHeight(ISpriteFrame frame, int index, int total)
+			{
+				return new FakeFrame(frame.Data[0], frame.Data[0]);
+			}
+
+			var fs = new FakeFileSystem();
+			fs.Indexed.With("sizes.shp", 3, 1, 1, 2);
+			using var pool = pooled ? new SpriteCachePool(64, 64) : null;
+			using var cache = Cache(pool, fs, null);
+			var first = cache.ReserveSprites("sizes.shp", default, Location, VaryHeight);
+			var duplicate = cache.ReserveSprites("sizes.shp", default, Location, VaryHeight);
+			var other = cache.ReserveSprites("sizes.shp", default, Location, VaryHeight, premultiplied: true);
+			cache.LoadReservations(null);
+			var sprites = cache.ResolveSprites(first);
+			var again = cache.ResolveSprites(duplicate);
+			var separate = cache.ResolveSprites(other);
+			Assert.That(sprites[1].Bounds.Left, Is.LessThan(sprites[2].Bounds.Left));
+			Assert.That(sprites[2].Bounds.Left, Is.LessThan(sprites[3].Bounds.Left));
+			Assert.That(sprites[3].Bounds.Left, Is.LessThan(sprites[0].Bounds.Left));
+			for (var i = 0; i < sprites.Length; i++)
+			{
+				Assert.That(again[i], Is.SameAs(sprites[i]));
+				Assert.That(separate[i], Is.Not.SameAs(sprites[i]));
+			}
+
+			Assert.Throws<InvalidOperationException>(() => cache.ResolveSprites(first));
+		}
+
+		[TestCase(true)]
+		[TestCase(false)]
+		public void ShortFinalWaveOnlyPacksItsOwnFrames(bool pooled)
+		{
+			var fs = new FakeFileSystem();
+			var names = Enumerable.Range(0, 256).Select(i => $"{i}.shp").Append("tall.shp").ToArray();
+			foreach (var name in names)
+				fs.Indexed.With(name, 1);
+
+			using var pool = pooled ? new SpriteCachePool(64, 64) : null;
+			var sprites = LoadFiles(pool, fs, false, names).Select(frames => frames.Single()).ToArray();
+			Assert.That(sprites, Has.None.Null);
+			Assert.That(sprites[^1].Bounds.Height, Is.EqualTo(2));
+			Assert.That(sprites.Distinct().Count(), Is.EqualTo(names.Length));
+			Assert.That(fs.Indexed.Reads, Is.EqualTo(names.Length));
 		}
 
 		// One load of some frames of one file. Entries of frames that were not reserved are null.
