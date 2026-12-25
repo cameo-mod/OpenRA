@@ -194,7 +194,7 @@ namespace OpenRA.Mods.Common.Traits
 					continue;
 				}
 
-				if (!mcv.IsIdle)
+				if (!WaitsForOrders(mcv.CurrentActivity))
 				{
 					order.Moving = true;
 					continue;
@@ -283,7 +283,7 @@ namespace OpenRA.Mods.Common.Traits
 				return;
 			}
 
-			if (!mcv.IsIdle || now < order.NextHomeCheck)
+			if (!WaitsForOrders(mcv.CurrentActivity) || now < order.NextHomeCheck)
 				return;
 
 			order.NextHomeCheck = now + 250;

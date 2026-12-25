@@ -42,6 +42,10 @@ namespace OpenRA.Mods.AS.Traits
 
 		public void EnterSpawner(Actor self)
 		{
+			// Never linked to a master (spawned alone): nothing to enter, and no kill or condition applies.
+			if (spawnerMaster == null)
+				return;
+
 			// Hopefully, self will be disposed shortly afterwards by SpawnerSlaveDisposal policy.
 			if (Master == null || Master.IsDead || spawnerMaster.CarrierMasterInfo.SpawnIsMissile)
 			{
@@ -82,7 +86,7 @@ namespace OpenRA.Mods.AS.Traits
 		public override void Stop(Actor self)
 		{
 			base.Stop(self);
-			if (!spawnerMaster.CarrierMasterInfo.SpawnIsMissile)
+			if (spawnerMaster != null && !spawnerMaster.CarrierMasterInfo.SpawnIsMissile)
 				EnterSpawner(self);
 		}
 	}

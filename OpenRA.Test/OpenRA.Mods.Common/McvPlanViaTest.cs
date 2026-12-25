@@ -233,7 +233,7 @@ namespace OpenRA.Test
 		{
 			var source = Source(ManagerSource);
 			var scan = Block(source, "void DeployMcvs(IBot bot, bool chooseLocation)");
-			Assert.That(scan, Does.Contain("a.Owner == player && a.IsIdle && Info.McvTypes.Contains(a.Info.Name)"));
+			Assert.That(scan, Does.Contain("a.Owner == player && WaitsForOrders(a.CurrentActivity) && Info.McvTypes.Contains(a.Info.Name)"));
 			Assert.That(Regex.IsMatch(source, @"if \(firstTick\)\s*\{[^{}]*DeployMcvs\(bot, false\);[^{}]*firstTick = false;"), Is.True);
 
 			var respond = Block(source, "void IBotRespondToAttack.RespondToAttack(IBot bot, Actor self, AttackInfo e)");
@@ -340,7 +340,7 @@ namespace OpenRA.Test
 			Assert.That(arrival, Does.Contain("YardLossCellSafe(mcv, mcv.Location)"));
 
 			var answer = Block(yardLoss, "bool AnswerYardLossDamage");
-			Assert.That(answer, Does.Contain("if (!YardLossBound(mcv) || mcv.IsIdle)").And.Contain("FailYardLoss(bot, mcv, \"yard_loss_danger\", true)"));
+			Assert.That(answer, Does.Contain("if (!YardLossBound(mcv) || WaitsForOrders(mcv.CurrentActivity))").And.Contain("FailYardLoss(bot, mcv, \"yard_loss_danger\", true)"));
 			var tick = Block(yardLoss, "void TickYardLossRecovery");
 			Assert.That(IndexIn(tick, "if (site == McvYardLossSite.Searching)"), Is.LessThan(IndexIn(tick, "new Order(\"Stop\", mcv, false)")));
 		}

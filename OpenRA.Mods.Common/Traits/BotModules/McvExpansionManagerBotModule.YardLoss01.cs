@@ -122,7 +122,7 @@ namespace OpenRA.Mods.Common.Traits
 			yardLossRetryAt = now + Math.Max(1, Info.RevokeRescanTicks);
 			if (yardLossStopping)
 			{
-				if (!mcv.IsIdle)
+				if (!WaitsForOrders(mcv.CurrentActivity))
 				{
 					if (now >= yardLossStopDeadline)
 						CloseYardLossDecision();
@@ -158,7 +158,7 @@ namespace OpenRA.Mods.Common.Traits
 				return;
 			}
 
-			if (!mcv.IsIdle || old != null || issuedPlans.ContainsKey(mcv))
+			if (!WaitsForOrders(mcv.CurrentActivity) || old != null || issuedPlans.ContainsKey(mcv))
 				bot.QueueOrder(new Order("Stop", mcv, false));
 
 			EndYardOrder(mcv, "yard_loss_redirect");
@@ -171,7 +171,7 @@ namespace OpenRA.Mods.Common.Traits
 			}
 
 			QueueViaOrders(bot, mcv, via);
-			if (cell != mcv.Location || !mcv.IsIdle)
+			if (cell != mcv.Location || !WaitsForOrders(mcv.CurrentActivity))
 				bot.QueueOrder(new Order("Move", mcv, Target.FromCell(world, cell), true));
 
 			activeMCVs[mcv] = cell;
@@ -198,7 +198,7 @@ namespace OpenRA.Mods.Common.Traits
 				yardLossCursor = 0;
 			}
 
-			if (!YardLossBound(mcv) || mcv.IsIdle)
+			if (!YardLossBound(mcv) || WaitsForOrders(mcv.CurrentActivity))
 				return false;
 
 			var order = yardOrders[mcv];
@@ -223,11 +223,11 @@ namespace OpenRA.Mods.Common.Traits
 			mcv.Owner == player && mcv.IsInWorld && !mcv.IsDead && !RelocatingYard(mcv) && !YardLossBound(mcv);
 
 		bool AvailableYardLossMcv(Actor mcv) => LiveYardLossMcv(mcv)
-			&& (yardOrders.TryGetValue(mcv, out var order) ? order.DeployTick < 0 : mcv.IsIdle || issuedPlans.ContainsKey(mcv));
+			&& (yardOrders.TryGetValue(mcv, out var order) ? order.DeployTick < 0 : WaitsForOrders(mcv.CurrentActivity) || issuedPlans.ContainsKey(mcv));
 
 		void TickBoundYardLoss(IBot bot, Actor mcv, BoundYardOrder order, int now, int grace)
 		{
-			if (!mcv.IsIdle)
+			if (!WaitsForOrders(mcv.CurrentActivity))
 			{
 				order.Moving = true;
 				if (order.DeployTick < 0 && now >= yardLossRetryAt)

@@ -94,7 +94,7 @@ namespace OpenRA.Mods.AS.Traits
 
 		void INotifySelected.Selected(Actor self)
 		{
-			if (spawnerMaster.Info.SlavesHaveFreeWill)
+			if (spawnerMaster == null || spawnerMaster.Info.SlavesHaveFreeWill)
 				return;
 
 			// I'm assuming these guys are selectable, both slave and the nexus.

@@ -413,10 +413,10 @@ namespace OpenRA.Test
 		[Test]
 		public void TheScanFilterThatOnlyAsksIdleMcvsIsPinned()
 		{
-			// A plan is only ever asked of an idle MCV owned by the bot, so a non-queued order issued for one cannot cancel a trip.
+			// A plan is only ever asked of an MCV of the bot that waits for orders, so a non-queued order issued for one cannot cancel a trip.
 			var source = Source(ManagerSource);
 			var scan = Block(source, "void DeployMcvs(IBot bot, bool chooseLocation)");
-			Assert.That(scan, Does.Contain("a.Owner == player && a.IsIdle && Info.McvTypes.Contains(a.Info.Name)"));
+			Assert.That(scan, Does.Contain("a.Owner == player && WaitsForOrders(a.CurrentActivity) && Info.McvTypes.Contains(a.Info.Name)"));
 			Assert.That(Regex.Matches(source, @"DeployMcv\(bot, ").Count, Is.EqualTo(2));
 			Assert.That(scan, Does.Contain("DeployMcv(bot, mcv, chooseLocation);"));
 		}

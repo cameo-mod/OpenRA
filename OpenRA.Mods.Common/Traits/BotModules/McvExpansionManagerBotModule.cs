@@ -14,6 +14,8 @@ using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
+using OpenRA.Activities;
+using OpenRA.Mods.Common.Activities;
 using OpenRA.Support;
 using OpenRA.Traits;
 
@@ -870,10 +872,14 @@ namespace OpenRA.Mods.Common.Traits
 				unitBuilder.RequestUnitProduction(bot, mcvType);
 		}
 
+		// SCRIN-BOT-BASICS-01: an aircraft MCV without orders hovers in FlyIdle and so is never IsIdle. FlyIdle with nothing queued behind it is waiting too.
+		// Ground actors never run FlyIdle, so for them this is IsIdle.
+		public static bool WaitsForOrders(Activity current) => current == null || current is FlyIdle { NextActivity: null };
+
 		void DeployMcvs(IBot bot, bool chooseLocation)
 		{
 			var newMCVs = world.ActorsHavingTrait<Transforms>()
-				.Where(a => a.Owner == player && a.IsIdle && Info.McvTypes.Contains(a.Info.Name));
+				.Where(a => a.Owner == player && WaitsForOrders(a.CurrentActivity) && Info.McvTypes.Contains(a.Info.Name));
 
 			foreach (var mcv in newMCVs)
 			{
