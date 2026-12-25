@@ -167,8 +167,9 @@ namespace OpenRA.Mods.Common.Traits
 
 		int conditionToken = Actor.InvalidConditionToken;
 
-		IEnumerable<int> rangeModifiers;
-		IEnumerable<int> reloadModifiers;
+		const int MaxStackModifiers = 32;
+		IRangeModifier[] rangeModifiers;
+		IReloadModifier[] reloadModifiers;
 		IEnumerable<int> damageModifiers;
 		IEnumerable<int> inaccuracyModifiers;
 
@@ -212,9 +213,43 @@ namespace OpenRA.Mods.Common.Traits
 			Barrels = barrels.ToArray();
 		}
 
+		// Sample every modifier before applying the percentages, as the projectile snapshots do.
+		// Keep the same decimal product and single truncation as Util.ApplyPercentageModifiers.
+		static int ApplyModifiers(int value, ReadOnlySpan<int> modifiers)
+		{
+			var result = (decimal)value;
+			foreach (var modifier in modifiers)
+				if (modifier != 100)
+					result *= modifier / 100m;
+
+			return (int)result;
+		}
+
+		void ReadRangeModifiers(Span<int> values)
+		{
+			for (var i = 0; i < values.Length; i++)
+				values[i] = rangeModifiers[i].GetRangeModifier();
+		}
+
+		int[] SnapshotRangeModifiers()
+		{
+			if (rangeModifiers.Length == 0)
+				return [];
+
+			var values = new int[rangeModifiers.Length];
+			ReadRangeModifiers(values);
+			return values;
+		}
+
 		public virtual WDist MaxRange()
 		{
-			return new WDist(Util.ApplyPercentageModifiers(Weapon.Range.Length, rangeModifiers.ToArray()));
+			var range = Weapon.Range;
+			if (rangeModifiers.Length == 0)
+				return range;
+
+			Span<int> values = rangeModifiers.Length <= MaxStackModifiers ? stackalloc int[rangeModifiers.Length] : new int[rangeModifiers.Length];
+			ReadRangeModifiers(values);
+			return new WDist(ApplyModifiers(range.Length, values));
 		}
 
 		protected override void Created(Actor self)
@@ -225,8 +260,8 @@ namespace OpenRA.Mods.Common.Traits
 			notifyBurstComplete = self.TraitsImplementing<INotifyBurstComplete>().ToArray();
 			notifyAttacks = self.TraitsImplementing<INotifyAttack>().Select(a => (self, a)).ToList();
 
-			rangeModifiers = self.TraitsImplementing<IRangeModifier>().ToArray().Select(m => m.GetRangeModifier());
-			reloadModifiers = self.TraitsImplementing<IReloadModifier>().ToArray().Select(m => m.GetReloadModifier(Info.Name));
+			rangeModifiers = self.TraitsImplementing<IRangeModifier>().ToArray();
+			reloadModifiers = self.TraitsImplementing<IReloadModifier>().ToArray();
 			damageModifiers = self.TraitsImplementing<IFirepowerModifier>().ToArray().Select(m => m.GetFirepowerModifier(Info.Name));
 			inaccuracyModifiers = self.TraitsImplementing<IInaccuracyModifier>().ToArray().Select(m => m.GetInaccuracyModifier());
 
@@ -383,7 +418,7 @@ namespace OpenRA.Mods.Common.Traits
 
 				InaccuracyModifiers = inaccuracyModifiers.ToArray(),
 
-				RangeModifiers = rangeModifiers.ToArray(),
+				RangeModifiers = SnapshotRangeModifiers(),
 
 				Source = MuzzlePosition(),
 				CurrentSource = MuzzlePosition,
@@ -414,7 +449,7 @@ namespace OpenRA.Mods.Common.Traits
 
 					InaccuracyModifiers = inaccuracyModifiers.ToArray(),
 
-					RangeModifiers = rangeModifiers.ToArray(),
+					RangeModifiers = SnapshotRangeModifiers(),
 
 					Source = CasingSpawnPosition(),
 					CurrentSource = CasingSpawnPosition,
@@ -464,9 +499,14 @@ namespace OpenRA.Mods.Common.Traits
 
 		int CalculateReloadDelay()
 		{
-			var modifiers = reloadModifiers.ToArray();
-			var delay = Util.ApplyPercentageModifiers(Weapon.ReloadDelay, modifiers);
-			return delay <= 0 ? 1 : delay;
+			if (reloadModifiers.Length == 0)
+				return Math.Max(1, Weapon.ReloadDelay);
+
+			Span<int> values = reloadModifiers.Length <= MaxStackModifiers ? stackalloc int[reloadModifiers.Length] : new int[reloadModifiers.Length];
+			for (var i = 0; i < values.Length; i++)
+				values[i] = reloadModifiers[i].GetReloadModifier(Info.Name);
+
+			return Math.Max(1, ApplyModifiers(Weapon.ReloadDelay, values));
 		}
 
 		protected virtual void UpdateBurst(Actor self, in Target target)
