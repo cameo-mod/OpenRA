@@ -44,7 +44,20 @@ namespace OpenRA.Test
 			public TestQueue(ActorInitializer init, ProductionQueueInfo info)
 				: base(init, info) { }
 
-			public override IEnumerable<ActorInfo> BuildableItems() => Buildable;
+			public override IEnumerable<ActorInfo> BuildableItems() => Buildable ?? base.BuildableItems();
+
+			public void UseProductionRules(params ConditionPrerequisiteInfo[] conditions)
+			{
+				Buildable = null;
+				productionTraits = [];
+				developerMode = (DeveloperMode)RuntimeHelpers.GetUninitializedObject(typeof(DeveloperMode));
+				conditionPrerequisites = conditions;
+				Set(Actor, "Info", new ActorInfo("factory", conditions));
+				var tree = new TechTree(new ActorInitializer(Actor, new TypeDictionary()));
+				typeof(ProductionQueue).GetProperty(nameof(TechTree)).SetValue(this, tree);
+				CacheProducibles();
+			}
+
 			public void CancelUnbuildable() => CancelUnbuildableItems();
 			public void AddForTest(ProductionItem item) => Queue.Add(item);
 			public void SetPreviousBuildableNames(params string[] names)
@@ -109,6 +122,122 @@ namespace OpenRA.Test
 			}
 
 			public void Dispose() => Game.Sound = previousSound;
+		}
+
+		[Test]
+		public void ChangesWithTheSameBuildableCountStillMigrateTheQueuedItem()
+		{
+			using var f = new Fixture();
+			f.Queue.UseProductionRules();
+			f.Queue.PrerequisitesAvailable("old");
+			var item = f.NewItem(started: false);
+			f.Queue.AddForTest(item);
+			f.Queue.CancelUnbuildable();
+			f.Queue.CancelUnbuildable();
+			Assert.That(f.Queue.CurrentItem(), Is.SameAs(item));
+
+			f.Queue.PrerequisitesUnavailable("old");
+			f.Queue.PrerequisitesAvailable("replacement");
+			f.Queue.CancelUnbuildable();
+			Assert.That(f.Queue.CurrentItem().Item, Is.EqualTo("replacement"));
+			Assert.That(f.Queue.TryBindUnbuildableEviction(item, f.Owner, 1, 100), Is.False);
+			Assert.That(f.Resources.Cash, Is.EqualTo(50));
+		}
+
+		[Test]
+		public void LosingTheOnlyBuildableRefundsOnceAndCreatesOneReceipt()
+		{
+			using var f = new Fixture();
+			f.Queue.UseProductionRules();
+			f.Queue.PrerequisitesAvailable("old");
+			var item = f.NewItem();
+			f.Queue.AddForTest(item);
+			f.Queue.CancelUnbuildable();
+			f.Queue.PrerequisitesUnavailable("old");
+			f.Queue.CancelUnbuildable();
+			f.Queue.CancelUnbuildable();
+
+			Assert.That(f.Queue.CurrentItem(), Is.Null);
+			Assert.That(f.Resources.Resources, Is.EqualTo(15));
+			Assert.That(f.Resources.Cash, Is.EqualTo(100));
+			Assert.That(f.Queue.TryBindUnbuildableEviction(item, f.Owner, 1, 100), Is.True);
+			Assert.That(f.Queue.TryConsumeUnbuildableEviction(item, f.Owner, 1, 100), Is.True);
+			Assert.That(f.Queue.TryConsumeUnbuildableEviction(item, f.Owner, 1, 100), Is.False);
+		}
+
+		[Test]
+		public void RebuildPreservesOnlyMatchingConditionStates()
+		{
+			using var f = new Fixture();
+			var match = Info<ConditionPrerequisiteInfo>((nameof(ConditionPrerequisiteInfo.Actor), "old"));
+			match.Queue.Add("Infantry");
+			var other = Info<ConditionPrerequisiteInfo>((nameof(ConditionPrerequisiteInfo.Actor), "replacement"));
+			other.Queue.Add("Vehicles");
+			f.Queue.UseProductionRules(match, other);
+			var keep = f.Queue.Producible[f.OldInfo];
+			var remove = f.Queue.Producible[f.ReplacementInfo];
+			keep.Buildable = true;
+			keep.Visible = false;
+			f.Queue.PrerequisitesUnavailable("old");
+			f.Queue.PrerequisitesItemVisible("old");
+			f.Queue.PrerequisitesAvailable("replacement");
+			f.Queue.PrerequisitesItemHidden("replacement");
+			Assert.That(remove.Buildable, Is.True);
+			Assert.That(remove.Visible, Is.False);
+
+			f.Queue.CacheProducibles();
+			Assert.That(f.Queue.Producible[f.OldInfo], Is.SameAs(keep));
+			Assert.That(keep.Buildable, Is.True);
+			Assert.That(keep.Visible, Is.False);
+			Assert.That(f.Queue.Producible[f.ReplacementInfo], Is.Not.SameAs(remove));
+			Assert.That(f.Queue.Producible[f.ReplacementInfo].Buildable, Is.False);
+			Assert.That(f.Queue.Producible[f.ReplacementInfo].Visible, Is.True);
+		}
+
+		[Test]
+		public void CustomBuildableSequenceIsReadOnceAndComparedAsASet()
+		{
+			using var f = new Fixture();
+			var passes = 0;
+			IEnumerable<ActorInfo> Choices()
+			{
+				passes++;
+				yield return f.ReplacementInfo;
+				yield return f.ReplacementInfo;
+			}
+
+			f.Queue.SetPreviousBuildableNames("replacement");
+			f.Queue.Buildable = Choices();
+			var item = f.NewItem(started: false);
+			f.Queue.AddForTest(item);
+			f.Queue.CancelUnbuildable();
+			Assert.That(f.Queue.CurrentItem(), Is.SameAs(item));
+			Assert.That(passes, Is.EqualTo(1));
+
+			f.Queue.SetPreviousBuildableNames("old");
+			f.Queue.CancelUnbuildable();
+			Assert.That(f.Queue.CurrentItem().Item, Is.EqualTo("replacement"));
+			Assert.That(passes, Is.EqualTo(2));
+		}
+
+		[Test]
+		public void CacheSkipsTemplatesAndFindsMatchingSecondaryBuildables()
+		{
+			using var f = new Fixture();
+			var primary = Info<BuildableInfo>((nameof(BuildableInfo.Queue), new[] { "Vehicles" }.ToFrozenSet()));
+			var secondary = Info<BuildableInfo>((nameof(BuildableInfo.Queue), new[] { "Infantry" }.ToFrozenSet()));
+			var actors = new Dictionary<string, ActorInfo>
+			{
+				["vehicle"] = new ActorInfo("vehicle", primary),
+				["both"] = new ActorInfo("both", primary, secondary),
+				["^template"] = new ActorInfo("^template", secondary),
+				["other"] = new ActorInfo("other")
+			};
+
+			var rules = new Ruleset(actors, new Dictionary<string, OpenRA.GameRules.WeaponInfo>(), null, null, null, null, null, null);
+			typeof(Map).GetProperty(nameof(Map.Rules)).SetValue(f.Queue.Actor.World.Map, rules);
+			f.Queue.UseProductionRules();
+			Assert.That(f.Queue.Producible.Keys, Is.EqualTo(new[] { actors["both"] }));
 		}
 
 		[Test]
