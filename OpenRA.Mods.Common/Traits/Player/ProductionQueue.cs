@@ -286,18 +286,27 @@ namespace OpenRA.Mods.Common.Traits
 		[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
 		public void CacheProducibles()
 		{
-			foreach (var a in Actor.World.Map.Rules.Actors.Values)
+			var actors = Actor.World.Map.Rules.Actors.Values;
+			if (Producible.Count != 0)
 			{
-				if (!Actor.Info.TraitInfos<ConditionPrerequisiteInfo>().Any(t => t.Queue.Contains(Info.Type) && t.Actor == a.Name))
-					Producible.Remove(a);
+				// Preserve removal order: it affects the slots reused when we add the items back.
+				var conditions = Actor.Info.TraitInfos<ConditionPrerequisiteInfo>().ToArray();
+				foreach (var a in actors)
+					if (!HasConditionPrerequisite(conditions, a.Name))
+						Producible.Remove(a);
 			}
 
 			if (!Enabled)
 				return;
 
-			foreach (var a in AllBuildables(Info.Type))
+			foreach (var a in actors)
 			{
+				if (a.Name[0] == '^' || !a.HasTraitInfo<BuildableInfo>())
+					continue;
+
 				var bi = BuildableInfo.GetTraitForQueue(a, Info.Type);
+				if (bi == null)
+					continue;
 
 				if (!Producible.ContainsKey(a))
 					Producible.Add(a, new ProductionState());
@@ -305,18 +314,18 @@ namespace OpenRA.Mods.Common.Traits
 			}
 		}
 
-		IEnumerable<ActorInfo> AllBuildables(string category)
+		bool HasConditionPrerequisite(ConditionPrerequisiteInfo[] conditions, string key)
 		{
-			return Actor.World.Map.Rules.Actors.Values
-				.Where(x =>
-					x.Name[0] != '^' &&
-					x.HasTraitInfo<BuildableInfo>() &&
-					BuildableInfo.GetTraitForQueue(x, category) != null);
+			foreach (var t in conditions)
+				if (t.Queue.Contains(Info.Type) && t.Actor == key)
+					return true;
+
+			return false;
 		}
 
 		public void PrerequisitesAvailable(string key)
 		{
-			if (conditionPrerequisites.Any(t => t.Queue.Contains(Info.Type) && t.Actor == key))
+			if (HasConditionPrerequisite(conditionPrerequisites, key))
 				return;
 
 			Producible[Actor.World.Map.Rules.Actors[key]].Buildable = true;
@@ -324,7 +333,7 @@ namespace OpenRA.Mods.Common.Traits
 
 		public void PrerequisitesUnavailable(string key)
 		{
-			if (conditionPrerequisites.Any(t => t.Queue.Contains(Info.Type) && t.Actor == key))
+			if (HasConditionPrerequisite(conditionPrerequisites, key))
 				return;
 
 			Producible[Actor.World.Map.Rules.Actors[key]].Buildable = false;
@@ -332,7 +341,7 @@ namespace OpenRA.Mods.Common.Traits
 
 		public void PrerequisitesItemHidden(string key)
 		{
-			if (conditionPrerequisites.Any(t => t.Queue.Contains(Info.Type) && t.Actor == key))
+			if (HasConditionPrerequisite(conditionPrerequisites, key))
 				return;
 
 			Producible[Actor.World.Map.Rules.Actors[key]].Visible = false;
@@ -340,7 +349,7 @@ namespace OpenRA.Mods.Common.Traits
 
 		public void PrerequisitesItemVisible(string key)
 		{
-			if (conditionPrerequisites.Any(t => t.Queue.Contains(Info.Type) && t.Actor == key))
+			if (HasConditionPrerequisite(conditionPrerequisites, key))
 				return;
 
 			Producible[Actor.World.Map.Rules.Actors[key]].Visible = true;
@@ -437,6 +446,36 @@ namespace OpenRA.Mods.Common.Traits
 				Queue[0].Tick(playerResources);
 		}
 
+		// Match the cached Where/Select over Producible in dictionary order. The fields
+		// have no side effects, so a mismatch can fall back to the normal set comparison.
+		bool SameBuildableNames()
+		{
+			var previous = lastBuildableNames.GetEnumerator();
+			foreach (var entry in Producible)
+				if (entry.Value.Buildable && (!previous.MoveNext() || previous.Current != entry.Key.Name))
+					return false;
+
+			return !previous.MoveNext();
+		}
+
+		HashSet<string> GetBuildableNames()
+		{
+			// Custom providers, payment checks and AllTech may have different filters.
+			var items = BuildableItems();
+			if (!ReferenceEquals(items, buildableProducibles))
+				return items.Select(b => b.Name).ToHashSet();
+
+			if (SameBuildableNames())
+				return lastBuildableNames;
+
+			var names = new HashSet<string>();
+			foreach (var entry in Producible)
+				if (entry.Value.Buildable)
+					names.Add(entry.Key.Name);
+
+			return names;
+		}
+
 		protected void CancelUnbuildableItems()
 		{
 			if (Queue.Count == 0)
@@ -446,7 +485,7 @@ namespace OpenRA.Mods.Common.Traits
 				return;
 			}
 
-			var buildableNames = BuildableItems().Select(b => b.Name).ToHashSet();
+			var buildableNames = GetBuildableNames();
 
 			// If the buildable set hasn't changed since last tick, no queued item can have
 			// transitioned to unbuildable, so there is nothing to migrate or cancel.
