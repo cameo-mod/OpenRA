@@ -210,6 +210,24 @@ namespace OpenRA.Mods.Common
 			return (int)a;
 		}
 
+		// Read every live modifier in trait order, including after a zero. As in
+		// ApplyPercentageModifiers, apply terrain last and truncate only once.
+		internal static int ApplySpeedModifiers(int speed, ISpeedModifier[] modifiers, int terrainSpeed = 100)
+		{
+			var result = (decimal)speed;
+			foreach (var modifier in modifiers)
+			{
+				var percentage = modifier.GetSpeedModifier();
+				if (percentage != 100)
+					result *= percentage / 100m;
+			}
+
+			if (terrainSpeed != 100)
+				result *= terrainSpeed / 100m;
+
+			return (int)result;
+		}
+
 		public static IEnumerable<CPos> RandomWalk(CPos p, MersenneTwister r)
 		{
 			while (true)

@@ -246,7 +246,7 @@ namespace OpenRA.Mods.Common.Traits
 		Rearmable rearmable;
 		IAircraftCenterPositionOffset[] positionOffsets;
 		IDisposable reservation;
-		IEnumerable<int> speedModifiers;
+		ISpeedModifier[] speedModifiers;
 		INotifyMoving[] notifyMoving;
 		INotifyCenterPositionChanged[] notifyCenterPositionChanged;
 		IOverrideAircraftLanding overrideAircraftLanding;
@@ -288,7 +288,7 @@ namespace OpenRA.Mods.Common.Traits
 
 			var turnSpeed = isIdleTurn ? IdleTurnSpeed ?? TurnSpeed : TurnSpeed;
 
-			return new WAngle(Util.ApplyPercentageModifiers(turnSpeed.Angle, speedModifiers).Clamp(1, 1024));
+			return new WAngle(Util.ApplySpeedModifiers(turnSpeed.Angle, speedModifiers).Clamp(1, 1024));
 		}
 
 		public Actor ReservedActor { get; private set; }
@@ -370,7 +370,7 @@ namespace OpenRA.Mods.Common.Traits
 		{
 			repairable = self.TraitOrDefault<Repairable>();
 			rearmable = self.TraitOrDefault<Rearmable>();
-			speedModifiers = self.TraitsImplementing<ISpeedModifier>().ToArray().Select(sm => sm.GetSpeedModifier());
+			speedModifiers = self.TraitsImplementing<ISpeedModifier>().ToArray();
 			cachedPosition = self.CenterPosition;
 			notifyMoving = self.TraitsImplementing<INotifyMoving>().ToArray();
 			positionOffsets = self.TraitsImplementing<IAircraftCenterPositionOffset>().ToArray();
@@ -630,9 +630,9 @@ namespace OpenRA.Mods.Common.Traits
 			return allowedToEnterRearmer || allowedToEnterRepairer;
 		}
 
-		public int MovementSpeed => !IsTraitDisabled && !IsTraitPaused ? Util.ApplyPercentageModifiers(Info.Speed, speedModifiers) : 0;
+		public int MovementSpeed => !IsTraitDisabled && !IsTraitPaused ? Util.ApplySpeedModifiers(Info.Speed, speedModifiers) : 0;
 		public int IdleMovementSpeed => Info.IdleSpeed < 0 ? MovementSpeed :
-			!IsTraitDisabled && !IsTraitPaused ? Util.ApplyPercentageModifiers(Info.IdleSpeed, speedModifiers) : 0;
+			!IsTraitDisabled && !IsTraitPaused ? Util.ApplySpeedModifiers(Info.IdleSpeed, speedModifiers) : 0;
 
 		public (CPos Cell, SubCell SubCell)[] OccupiedCells()
 		{
