@@ -129,12 +129,17 @@ namespace OpenRA.Mods.Common.Traits.Render
 
 				// Return to the caller whether the renderable position or size has changed
 				var visible = IsVisible;
-				var offset = Animation.OffsetFunc?.Invoke() ?? WVec.Zero;
-				var sequence = Animation.Animation.CurrentSequence;
+				var offsetChanged = false;
+				if (Animation.OffsetFunc != null)
+				{
+					var offset = Animation.OffsetFunc();
+					offsetChanged = offset != cachedOffset;
+					cachedOffset = offset;
+				}
 
-				var updated = visible != cachedVisible || offset != cachedOffset || sequence != cachedSequence;
+				var sequence = Animation.Animation.CurrentSequence;
+				var updated = visible != cachedVisible || offsetChanged || sequence != cachedSequence;
 				cachedVisible = visible;
-				cachedOffset = offset;
 				cachedSequence = sequence;
 
 				return updated;
