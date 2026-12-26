@@ -12,6 +12,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using OpenRA.Primitives;
 using OpenRA.Traits;
 
@@ -36,6 +37,9 @@ namespace OpenRA
 		TraitInfo[] constructOrderCache = null;
 
 		public ActorInfo(ObjectCreator creator, string name, MiniYaml node)
+			: this(creator, name, node, null) { }
+
+		internal ActorInfo(ObjectCreator creator, string name, MiniYaml node, Func<ObjectCreator, MiniYamlNode, TraitInfo> loadTrait)
 		{
 			try
 			{
@@ -47,7 +51,7 @@ namespace OpenRA
 					{
 						// HACK: The linter does not want to crash when a trait doesn't exist but only print an error instead
 						// LoadTraitInfo will only return null to signal us to abort here if the linter is running
-						var trait = LoadTraitInfo(creator, t.Key, t.Value);
+						var trait = loadTrait == null ? LoadTraitInfo(creator, t.Key, t.Value) : loadTrait(creator, t);
 						if (trait != null)
 							traits.Add(trait);
 					}
@@ -73,7 +77,7 @@ namespace OpenRA
 			traits.TrimExcess();
 		}
 
-		static TraitInfo LoadTraitInfo(ObjectCreator creator, string traitName, MiniYaml my)
+		internal static TraitInfo LoadTraitInfo(ObjectCreator creator, string traitName, MiniYaml my)
 		{
 			if (!string.IsNullOrEmpty(my.Value))
 				throw new YamlException($"Junk value `{my.Value}` on trait node {traitName}");
@@ -101,88 +105,133 @@ namespace OpenRA
 			return info;
 		}
 
+		// The declared prerequisites depend only on the trait type. Whether a dependency
+		// is satisfied depends on the actor and must be checked for each definition.
+		sealed class ConstructionDependencies(Type type)
+		{
+			public readonly Type[] Required = DependenciesOf(type, typeof(Requires<>)).ToArray();
+			public readonly Type[] Optional = DependenciesOf(type, typeof(NotBefore<>)).ToArray();
+		}
+
+		static readonly ConditionalWeakTable<Type, ConstructionDependencies> DependencyCache = new();
+
+		readonly record struct PendingTrait(TraitInfo Trait, ConstructionDependencies Dependencies);
+
+		enum DependencyState { Missing, Pending, Resolved }
+
+		DependencyState StateOf(Type type, Dictionary<Type, DependencyState> states,
+			ReadOnlySpan<TraitInfo> resolved, List<PendingTrait> pending)
+		{
+			if (states.TryGetValue(type, out var state))
+				return state;
+
+			// All providers must be ready, including subclasses and multiple implementations.
+			foreach (var entry in pending)
+				if (type.IsAssignableFrom(entry.Trait.GetType()))
+					return states[type] = DependencyState.Pending;
+
+			// No provider is pending, so an exact interface or base-type index hit is ready.
+			// Keep the assignability fallback for variant generic interfaces.
+			if (traits.Contains(type))
+				return states[type] = DependencyState.Resolved;
+
+			foreach (var trait in resolved)
+				if (type.IsAssignableFrom(trait.GetType()))
+					return states[type] = DependencyState.Resolved;
+
+			return states[type] = DependencyState.Missing;
+		}
+
+		bool CanConstruct(ConstructionDependencies dependencies, Dictionary<Type, DependencyState> states,
+			ReadOnlySpan<TraitInfo> resolved, List<PendingTrait> pending)
+		{
+			foreach (var type in dependencies.Required)
+				if (StateOf(type, states, resolved, pending) != DependencyState.Resolved)
+					return false;
+
+			foreach (var type in dependencies.Optional)
+				if (StateOf(type, states, resolved, pending) == DependencyState.Pending)
+					return false;
+
+			return true;
+		}
+
 		public IEnumerable<TraitInfo> TraitsInConstructOrder()
 		{
 			if (constructOrderCache != null)
 				return constructOrderCache;
 
-			var source = traits.WithInterface<TraitInfo>().Select(i => new
+			var source = traits.WithInterface<TraitInfo>();
+			var result = new TraitInfo[source.Count];
+			var count = 0;
+			var pending = new List<PendingTrait>();
+			foreach (var trait in source)
 			{
-				Trait = i,
-				Type = i.GetType(),
-				Dependencies = PrerequisitesOf(i).ToList(),
-				OptionalDependencies = OptionalPrerequisitesOf(i).ToList()
-			}).ToList();
-
-			var resolved = source.Where(s => s.Dependencies.Count == 0 && s.OptionalDependencies.Count == 0).ToList();
-			var unresolved = source.ToHashSet();
-			unresolved.ExceptWith(resolved);
-
-			static bool AreResolvable(Type a, Type b) => a.IsAssignableFrom(b);
-
-			// This query detects which unresolved traits can be immediately resolved as all their direct dependencies are met.
-			var more = unresolved.Where(u =>
-				u.Dependencies.All(d => // To be resolvable, all dependencies must be satisfied according to the following conditions:
-					resolved.Exists(r => AreResolvable(d, r.Type)) && // There must exist a resolved trait that meets the dependency.
-					!unresolved.Any(u1 => AreResolvable(d, u1.Type))) && // All matching traits that meet this dependency must be resolved first.
-				u.OptionalDependencies.All(d => // To be resolvable, all optional dependencies must be satisfied according to the following condition:
-					!unresolved.Any(u1 => AreResolvable(d, u1.Type)))); // All matching traits that meet this optional dependencies must be resolved first.
-
-			// Continue resolving traits as long as possible.
-			// Each time we resolve some traits, this means dependencies for other traits may then be possible to satisfy in the next pass.
-#pragma warning disable CA1851 // Possible multiple enumerations of 'IEnumerable' collection
-			var readyToResolve = more.ToList();
-			while (readyToResolve.Count != 0)
-			{
-				resolved.AddRange(readyToResolve);
-				unresolved.ExceptWith(readyToResolve);
-				readyToResolve.Clear();
-				readyToResolve.AddRange(more);
+				var dependencies = DependencyCache.GetValue(trait.GetType(), static type => new ConstructionDependencies(type));
+				if (dependencies.Required.Length == 0 && dependencies.Optional.Length == 0)
+					result[count++] = trait;
+				else
+					pending.Add(new PendingTrait(trait, dependencies));
 			}
-#pragma warning restore CA1851
 
-			if (unresolved.Count != 0)
+			var next = new List<PendingTrait>(pending.Count);
+			var states = new Dictionary<Type, DependencyState>();
+			while (pending.Count != 0)
+			{
+				// Resolve a complete round in declaration order. A trait that becomes ready
+				// during this round can satisfy dependencies only in the next round.
+				var before = count;
+				states.Clear();
+				foreach (var entry in pending)
+					if (CanConstruct(entry.Dependencies, states, result.AsSpan(0, before), pending))
+						result[count++] = entry.Trait;
+					else
+						next.Add(entry);
+
+				if (count == before)
+					break;
+
+				pending.Clear();
+				(pending, next) = (next, pending);
+			}
+
+			if (pending.Count != 0)
 			{
 				var exceptionString = "ActorInfo(\"" + Name + "\") failed to initialize because of the following:\n";
-				var missing = unresolved.SelectMany(u => u.Dependencies.Where(d => !source.Any(s => AreResolvable(d, s.Type)))).Distinct();
+				var missing = pending.SelectMany(u => u.Dependencies.Required)
+					.Where(d => !source.Any(s => d.IsAssignableFrom(s.GetType()))).Distinct();
+				var resolved = result.Take(count).Select(r => r.GetType()).ToHashSet();
 
 				exceptionString += "Missing:\n";
 				foreach (var m in missing)
 					exceptionString += m + " \n";
 
 				exceptionString += "Unresolved:\n";
-				foreach (var u in unresolved)
+				foreach (var u in pending)
 				{
-					var deps = u.Dependencies.Where(d => !resolved.Exists(r => r.Type == d));
-					var optDeps = u.OptionalDependencies.Where(d => !resolved.Exists(r => r.Type == d));
+					var deps = u.Dependencies.Required.Where(d => !resolved.Contains(d));
+					var optDeps = u.Dependencies.Optional.Where(d => !resolved.Contains(d));
 					var allDeps = string.Join(", ", deps.Select(o => o.ToString()).Concat(optDeps.Select(o => $"[{o}]")));
-					exceptionString += $"{u.Type}: {{ {allDeps} }}\n";
+					exceptionString += $"{u.Trait.GetType()}: {{ {allDeps} }}\n";
 				}
 
 				throw new YamlException(exceptionString);
 			}
 
-			constructOrderCache = resolved.Select(r => r.Trait).ToArray();
-			return constructOrderCache;
+			constructOrderCache = result;
+			return result;
 		}
 
-		public static IEnumerable<Type> PrerequisitesOf(TraitInfo info)
+		static IEnumerable<Type> DependenciesOf(Type type, Type declaration)
 		{
-			return info
-				.GetType()
-				.GetInterfaces()
-				.Where(t => t.IsGenericType && t.GetGenericTypeDefinition() == typeof(Requires<>))
+			return type.GetInterfaces()
+				.Where(t => t.IsGenericType && t.GetGenericTypeDefinition() == declaration)
 				.Select(t => t.GetGenericArguments()[0]);
 		}
 
-		public static IEnumerable<Type> OptionalPrerequisitesOf(TraitInfo info)
-		{
-			return info
-				.GetType()
-				.GetInterfaces()
-				.Where(t => t.IsGenericType && t.GetGenericTypeDefinition() == typeof(NotBefore<>))
-				.Select(t => t.GetGenericArguments()[0]);
-		}
+		public static IEnumerable<Type> PrerequisitesOf(TraitInfo info) => DependenciesOf(info.GetType(), typeof(Requires<>));
+
+		public static IEnumerable<Type> OptionalPrerequisitesOf(TraitInfo info) => DependenciesOf(info.GetType(), typeof(NotBefore<>));
 
 		public bool HasTraitInfo<T>() where T : ITraitInfoInterface { return traits.Contains<T>(); }
 		public T TraitInfo<T>() where T : ITraitInfoInterface { return traits.Get<T>(); }

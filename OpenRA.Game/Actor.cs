@@ -14,6 +14,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using Eluant;
 using Eluant.ObjectBinding;
 using OpenRA.Activities;
@@ -86,23 +87,15 @@ namespace OpenRA
 
 		public WRot Orientation => facing?.Orientation ?? WRot.None;
 
-		sealed class ConditionState
-		{
-			/// <summary>Delegates that have registered to be notified when this condition changes.</summary>
-			public readonly List<VariableObserverNotifier> Notifiers = [];
-
-			/// <summary>Unique integers identifying granted instances of the condition.</summary>
-			public readonly HashSet<int> Tokens = [];
-		}
-
-		readonly Dictionary<string, ConditionState> conditionStates = [];
+		/// <summary>Observers in registration order, only for conditions that have listeners.</summary>
+		readonly Dictionary<string, List<VariableObserverNotifier>> conditionStates = [];
 
 		/// <summary>Each granted condition receives a unique token that is used when revoking.</summary>
 		readonly Dictionary<int, string> conditionTokens = [];
 
 		int nextConditionToken = 1;
 
-		/// <summary>Cache of condition -> enabled state for quick evaluation of token counter conditions.</summary>
+		/// <summary>Number of active tokens for each observed or previously granted condition.</summary>
 		readonly Dictionary<string, int> conditionCache = [];
 
 		/// <summary>Read-only version of conditionCache that is passed to IConditionConsumers.</summary>
@@ -120,6 +113,7 @@ namespace OpenRA
 		readonly IDefaultVisibility defaultVisibility;
 		readonly INotifyBecomingIdle[] becomingIdles;
 		readonly INotifyIdle[] tickIdles;
+		readonly ITargetablePositions[] targetablePositions;
 		readonly IEnumerable<WPos> enabledTargetableWorldPositions;
 		bool created;
 
@@ -202,7 +196,7 @@ namespace OpenRA
 				becomingIdles = becomingIdlesList.ToArray();
 				tickIdles = tickIdlesList.ToArray();
 				Targetables = targetablesList.ToArray();
-				var targetablePositions = targetablePositionsList.ToArray();
+				targetablePositions = targetablePositionsList.ToArray();
 				EnabledTargetablePositions = targetablePositions.Where(Exts.IsTraitEnabled);
 				enabledTargetableWorldPositions = EnabledTargetablePositions.SelectMany(tp => tp.TargetablePositions(this));
 				SyncHashes = syncHashesList.ToArray();
@@ -228,13 +222,10 @@ namespace OpenRA
 					allObserverNotifiers.Add(variableUser.Notifier);
 					foreach (var variable in variableUser.Variables)
 					{
-						var cs = conditionStates.GetOrAdd(variable);
-						cs.Notifiers.Add(variableUser.Notifier);
+						conditionStates.GetOrAdd(variable, static _ => new List<VariableObserverNotifier>()).Add(variableUser.Notifier);
 
-						// Initialize conditions that have not yet been granted to 0
-						// NOTE: Some conditions may have already been granted by INotifyCreated calling GrantCondition,
-						// and we choose to assign the token count to safely cover both cases instead of adding an if branch.
-						conditionCache[variable] = cs.Tokens.Count;
+						// Keep grants from construction and INotifyCreated, including any already revoked to zero.
+						conditionCache.TryAdd(variable, 0);
 					}
 				}
 			}
@@ -571,6 +562,20 @@ namespace OpenRA
 			return false;
 		}
 
+		internal bool HasTargetablePositionInRange(WPos origin, long rangeSquared)
+		{
+			// As in GetTargetablePositions, only fall back to the center if no provider is enabled.
+			// An enabled provider may legitimately return no positions.
+			if (!EnabledTargetablePositions.Any())
+				return (CenterPosition - origin).HorizontalLengthSquared <= rangeSquared;
+
+			foreach (var provider in targetablePositions)
+				if (provider.IsTraitEnabled() && Target.AnyPositionInRange(provider.TargetablePositions(this), origin, rangeSquared))
+					return true;
+
+			return false;
+		}
+
 		public IEnumerable<WPos> GetTargetablePositions()
 		{
 			if (EnabledTargetablePositions.Any())
@@ -581,21 +586,14 @@ namespace OpenRA
 
 		#region Conditions
 
-		void UpdateConditionState(string condition, int token, bool isRevoke)
+		void UpdateConditionState(string condition, int delta)
 		{
-			var conditionState = conditionStates.GetOrAdd(condition);
+			// conditionTokens has already accepted the new token or removed a valid one.
+			// Update the count before any callback, which may itself grant or revoke conditions.
+			CollectionsMarshal.GetValueRefOrAddDefault(conditionCache, condition, out _) += delta;
 
-			if (isRevoke)
-				conditionState.Tokens.Remove(token);
-			else
-				conditionState.Tokens.Add(token);
-
-			conditionCache[condition] = conditionState.Tokens.Count;
-
-			// Conditions may be granted or revoked before the state is initialized.
-			// These notifications will be processed after INotifyCreated.Created.
-			if (created)
-				foreach (var notify in conditionState.Notifiers)
+			if (created && conditionStates.TryGetValue(condition, out var notifiers))
+				foreach (var notify in notifiers)
 					notify(this, readOnlyConditionCache);
 		}
 
@@ -611,7 +609,7 @@ namespace OpenRA
 
 			var token = nextConditionToken++;
 			conditionTokens.Add(token, condition);
-			UpdateConditionState(condition, token, false);
+			UpdateConditionState(condition, 1);
 			return token;
 		}
 
@@ -622,12 +620,9 @@ namespace OpenRA
 		/// <returns>The invalid token ID.</returns>
 		public int RevokeCondition(int token)
 		{
-			if (!conditionTokens.TryGetValue(token, out var condition))
-				return InvalidConditionToken;
-			// throw new InvalidOperationException($"Attempting to revoke condition with invalid token {token} for {this}.");
+			if (conditionTokens.Remove(token, out var condition))
+				UpdateConditionState(condition, -1);
 
-			conditionTokens.Remove(token);
-			UpdateConditionState(condition, token, true);
 			return InvalidConditionToken;
 		}
 

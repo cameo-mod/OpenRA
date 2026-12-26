@@ -114,24 +114,34 @@ namespace OpenRA.Mods.Common.Traits
 			if (cachedTargetablePositions == null ||
 				cacheInput != newCacheInput)
 			{
-				cachedTargetablePositions = TargetablePositions(self).ToArray();
+				cachedTargetablePositions = TargetablePositions(self);
 				cacheInput = newCacheInput;
 			}
 
 			return cachedTargetablePositions;
 		}
 
-		IEnumerable<WPos> TargetablePositions(Actor self)
+		WPos[] TargetablePositions(Actor self)
 		{
-			if (Info.UseTargetableCellsOffsets && targetableCells != null)
-				foreach (var c in targetableCells.TargetableCells())
-					yield return self.World.Map.CenterOfCell(c.Cell);
+			// Cells precede offsets. Return a fresh snapshot when the inputs change because
+			// callers may still be enumerating the previous array.
+			var cells = Info.UseTargetableCellsOffsets && targetableCells != null ? targetableCells.TargetableCells() : [];
+			var count = cells.Length + Info.TargetableOffsets.Length;
+			if (count == 0)
+				return [];
+
+			var positions = new WPos[count];
+			var index = 0;
+			foreach (var c in cells)
+				positions[index++] = self.World.Map.CenterOfCell(c.Cell);
 
 			foreach (var o in Info.TargetableOffsets)
 			{
 				var offset = CalculateTargetableOffset(self, o);
-				yield return self.CenterPosition + offset;
+				positions[index++] = self.CenterPosition + offset;
 			}
+
+			return positions;
 		}
 
 		WVec CalculateTargetableOffset(Actor self, in WVec offset)

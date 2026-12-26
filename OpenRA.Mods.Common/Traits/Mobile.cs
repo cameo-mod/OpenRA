@@ -184,7 +184,7 @@ namespace OpenRA.Mods.Common.Traits
 		IFacing, IDeathActorInitModifier, INotifyAddedToWorld, INotifyRemovedFromWorld, INotifyBlockingMove, IActorPreviewInitModifier, INotifyBecomingIdle, ISync
 	{
 		readonly Actor self;
-		readonly Lazy<IEnumerable<int>> speedModifiers;
+		readonly Lazy<ISpeedModifier[]> speedModifiers;
 		public IEnumerable<int> TurnSpeedModifiers;
 
 		readonly bool returnToCellOnCreation;
@@ -285,7 +285,7 @@ namespace OpenRA.Mods.Common.Traits
 		{
 			self = init.Self;
 
-			speedModifiers = Exts.Lazy(() => self.TraitsImplementing<ISpeedModifier>().ToArray().Select(x => x.GetSpeedModifier()));
+			speedModifiers = Exts.Lazy(() => self.TraitsImplementing<ISpeedModifier>().ToArray());
 
 			ToSubCell = FromSubCell = info.LocomotorInfo.SharesCell ? init.World.Map.Grid.DefaultSubCell : SubCell.FullCell;
 
@@ -779,9 +779,7 @@ namespace OpenRA.Mods.Common.Traits
 		public int MovementSpeedForCell(CPos cell)
 		{
 			var terrainSpeed = Locomotor.MovementSpeedForCell(cell);
-			var modifiers = speedModifiers.Value.Append(terrainSpeed);
-
-			return Util.ApplyPercentageModifiers(Info.Speed, modifiers);
+			return Util.ApplySpeedModifiers(Info.Speed, speedModifiers.Value, terrainSpeed);
 		}
 
 		public CPos NearestMoveableCell(CPos target, int minRange, int maxRange)

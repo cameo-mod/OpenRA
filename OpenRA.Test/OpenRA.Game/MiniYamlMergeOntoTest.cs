@@ -98,6 +98,38 @@ World:
 			Assert.That(MiniYaml.MergeOnto(prefix, []).WriteToString(), Is.EqualTo(Old(Mod())));
 		}
 
+		[TestCase(TestName = "MergeOnto: changes to a nested parent reach inherited subtrees only on that map")]
+		public void NestedParentOverride()
+		{
+			const string Source =
+@"Fields:
+	Size: small
+	Unused:
+Base:
+	Group:
+		Inherits: Fields
+		-Unused:
+Child:
+	Inherits: Base
+";
+			const string Map =
+@"Fields:
+	Size: large
+	Added: yes
+";
+
+			var prefix = MiniYaml.CreateMergePrefix([Yaml(Source)]);
+			var original = Value(MiniYaml.MergeOnto(prefix, []), "Child");
+			var changed = Value(MiniYaml.MergeOnto(prefix, [Yaml(Map)]), "Child");
+			var group = changed.NodeWithKey("Group").Value;
+
+			Assert.That(group.Nodes.Select(n => n.Key), Is.EqualTo(["Size", "Added"]));
+			Assert.That(group.Nodes[0].Value.Value, Is.EqualTo("large"));
+			Assert.That(group.Nodes[1].Value.Value, Is.EqualTo("yes"));
+			Assert.That(original.NodeWithKey("Group").Value.Nodes.Single().Value.Value, Is.EqualTo("small"));
+			Assert.That(Value(MiniYaml.MergeOnto(prefix, []), "Child"), Is.SameAs(original));
+		}
+
 		[TestCase(TestName = "MergeOnto: a map that changes a parent resolves every key that inherits it")]
 		public void CustomParent()
 		{

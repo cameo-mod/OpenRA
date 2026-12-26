@@ -66,17 +66,8 @@ namespace OpenRA
 
 		public void AddTrait(Actor actor, object val)
 		{
-			var t = val.GetType();
-
-			foreach (var i in t.GetInterfaces())
-				InnerAdd(actor, i, val);
-			foreach (var tt in t.BaseTypes())
-				InnerAdd(actor, tt, val);
-		}
-
-		void InnerAdd(Actor actor, Type t, object val)
-		{
-			InnerGet(t).Add(actor, val);
+			foreach (var type in TypeDictionary.KeysFor(val.GetType()))
+				InnerGet(type).Add(actor, val);
 		}
 
 		static void CheckDestroyed(Actor actor)
@@ -150,17 +141,95 @@ namespace OpenRA
 
 		sealed class TraitContainer<T> : ITraitContainer
 		{
+			// Keep one actor per ID and its traits together in registration order.
+			// A key with at most one trait per actor needs no separate offsets.
 			readonly List<Actor> actors = [];
 			readonly List<T> traits = [];
+			List<int> starts;
+			List<Actor> actionOwners;
+			int version;
 
 			public int Queries { get; private set; }
 
+			// The position after the last group is the end of the trait list.
+			int Start(int group)
+			{
+				if (starts == null)
+					return group;
+
+				return group < starts.Count ? starts[group] : traits.Count;
+			}
+
+			void CreateOffsets()
+			{
+				starts = new List<int>(actors.Capacity);
+				for (var i = 0; i < actors.Count; i++)
+					starts.Add(i);
+			}
+
 			public void Add(Actor actor, object trait)
 			{
-				var actorsSpan = CollectionsMarshal.AsSpan(actors);
-				var insertIndex = actorsSpan.BinarySearchMany(actor.ActorID + 1);
-				actors.Insert(insertIndex, actor);
-				traits.Insert(insertIndex, (T)trait);
+				// IDs are normally increasing. Register any late traits at the end of their owner's range.
+				if (actors.Count == 0 || actors[^1].ActorID <= actor.ActorID)
+				{
+					if (actors.Count == 0 || actors[^1] != actor)
+					{
+						actors.Add(actor);
+						starts?.Add(traits.Count);
+					}
+					else if (starts == null)
+						CreateOffsets();
+
+					traits.Add((T)trait);
+					actionOwners?.Add(actor);
+				}
+				else
+					Insert(actor, (T)trait);
+
+				version++;
+			}
+
+			void Insert(Actor actor, T trait)
+			{
+				// Add already handled actors at or beyond the end.
+				var group = CollectionsMarshal.AsSpan(actors).BinarySearchMany(actor.ActorID);
+				var found = actors[group] == actor;
+				if (found && starts == null)
+					CreateOffsets();
+
+				var index = Start(found ? group + 1 : group);
+				if (!found)
+				{
+					actors.Insert(group, actor);
+					starts?.Insert(group, index);
+				}
+
+				traits.Insert(index, trait);
+				actionOwners?.Insert(index, actor);
+				ShiftOffsets(group + 1, 1);
+			}
+
+			public void RemoveActor(uint actor)
+			{
+				var group = CollectionsMarshal.AsSpan(actors).BinarySearchMany(actor);
+				if (group >= actors.Count || actors[group].ActorID != actor)
+					return;
+
+				var index = Start(group);
+				var length = Start(group + 1) - index;
+				traits.RemoveRange(index, length);
+				actionOwners?.RemoveRange(index, length);
+				actors.RemoveAt(group);
+				starts?.RemoveAt(group);
+				ShiftOffsets(group, -length);
+				version++;
+			}
+
+			void ShiftOffsets(int group, int delta)
+			{
+				var offsets = CollectionsMarshal.AsSpan(starts);
+				for (var i = group; i < offsets.Length; i++)
+					offsets[i] += delta;
 			}
 
 			public T Get(Actor actor)
@@ -175,15 +244,18 @@ namespace OpenRA
 			public T GetOrDefault(Actor actor)
 			{
 				++Queries;
-				var actorsSpan = CollectionsMarshal.AsSpan(actors);
-				var index = actorsSpan.BinarySearchMany(actor.ActorID);
-				if (index >= actorsSpan.Length || actorsSpan[index] != actor)
+				var group = CollectionsMarshal.AsSpan(actors).BinarySearchMany(actor.ActorID);
+				if (group >= actors.Count || actors[group] != actor)
 					return default;
 
-				if (index + 1 < actorsSpan.Length && actorsSpan[index + 1] == actor)
+				if (actors.Count == traits.Count)
+					return traits[group];
+
+				var start = starts[group];
+				if (Start(group + 1) > start + 1)
 					throw new InvalidOperationException($"Actor {actor.Info.Name} has multiple traits of type `{typeof(T)}`");
 
-				return traits[index];
+				return traits[start];
 			}
 
 			public IEnumerable<T> GetMultiple(uint actor)
@@ -204,22 +276,47 @@ namespace OpenRA
 
 			struct MultipleEnumerator : IEnumerator<T>
 			{
-				readonly List<Actor> actors;
-				readonly List<T> traits;
+				readonly TraitContainer<T> container;
 				readonly uint actor;
 				int index;
+				int end;
+				int version;
+
 				public MultipleEnumerator(TraitContainer<T> container, uint actor)
 					: this()
 				{
-					actors = container.actors;
-					traits = container.traits;
+					this.container = container;
 					this.actor = actor;
 					Reset();
 				}
 
-				public void Reset() { index = CollectionsMarshal.AsSpan(actors).BinarySearchMany(actor) - 1; }
-				public bool MoveNext() { return ++index < actors.Count && actors[index].ActorID == actor; }
-				public readonly T Current => traits[index];
+				// Creation callbacks may add traits while enumerating. Refresh the
+				// range on mutation, leaving the cursor at the same flat index.
+				void FindRange(bool reset)
+				{
+					version = container.version;
+					var group = CollectionsMarshal.AsSpan(container.actors).BinarySearchMany(actor);
+					var start = container.Start(group);
+					if (reset)
+						index = start - 1;
+
+					if (group >= container.actors.Count || container.actors[group].ActorID != actor || index + 1 < start)
+						end = 0;
+					else
+						end = container.Start(group + 1);
+				}
+
+				public void Reset() => FindRange(true);
+
+				public bool MoveNext()
+				{
+					if (version != container.version)
+						FindRange(false);
+
+					return ++index < end;
+				}
+
+				public readonly T Current => container.traits[index];
 				readonly object System.Collections.IEnumerator.Current => Current;
 				public readonly void Dispose() { }
 			}
@@ -231,34 +328,62 @@ namespace OpenRA
 				return new AllEnumerable(this);
 			}
 
-			public IEnumerable<Actor> Actors()
+			// Keep a flat cursor so changes during enumeration still affect the
+			// same slot as before. Sequential reads advance by at most one group.
+			int GroupAt(int index, int group)
 			{
-				++Queries;
-				Actor last = null;
-				for (var i = 0; i < actors.Count; i++)
-				{
-					var current = actors[i];
-					if (current == last)
-						continue;
+				var offsets = CollectionsMarshal.AsSpan(starts);
+				if (group >= offsets.Length || offsets[group] > index)
+					group = 0;
 
-					yield return current;
-					last = current;
-				}
+				while (group + 1 < offsets.Length && offsets[group + 1] <= index)
+					group++;
+
+				return group;
 			}
 
-			public IEnumerable<Actor> Actors(Func<T, bool> predicate)
+			public IEnumerable<Actor> Actors() => MatchingActors(null, false);
+
+			public IEnumerable<Actor> Actors(Func<T, bool> predicate) => MatchingActors(predicate, true);
+
+			// Stop on the first match. A callback that changes the collection
+			// must resume at the next flat index, even if that changes owners.
+			bool Matches(Func<T, bool> predicate, int end, ref int index)
+			{
+				var stamp = version;
+				while (!predicate(traits[index]))
+				{
+					if (stamp != version || index + 1 >= end)
+						return false;
+
+					index++;
+				}
+
+				return true;
+			}
+
+			IEnumerable<Actor> MatchingActors(Func<T, bool> predicate, bool filter)
 			{
 				++Queries;
 				Actor last = null;
-
-				for (var i = 0; i < actors.Count; i++)
+				var group = 0;
+				for (var i = 0; i < traits.Count; i++)
 				{
-					var current = actors[i];
-					if (current == last || !predicate(traits[i]))
-						continue;
+					var single = actors.Count == traits.Count;
+					group = single ? i : GroupAt(i, group);
+					var current = actors[group];
+					var stamp = version;
+					if (current != last)
+					{
+						if (filter && !Matches(predicate, single ? i + 1 : Start(group + 1), ref i))
+							continue;
 
-					yield return current;
-					last = current;
+						yield return current;
+						last = current;
+					}
+
+					if (!single && stamp == version)
+						i = Start(group + 1) - 1;
 				}
 			}
 
@@ -270,56 +395,81 @@ namespace OpenRA
 				System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() { return GetEnumerator(); }
 			}
 
-			struct AllEnumerator : IEnumerator<TraitPair<T>>
+			struct AllEnumerator(TraitContainer<T> container) : IEnumerator<TraitPair<T>>
 			{
-				readonly List<Actor> actors;
-				readonly List<T> traits;
-				int index;
-				public AllEnumerator(TraitContainer<T> container)
-					: this()
+				int index = -1;
+				int group;
+				int end;
+				int version;
+
+				public void Reset()
 				{
-					actors = container.actors;
-					traits = container.traits;
-					Reset();
+					index = -1;
+					group = 0;
+					end = 0;
 				}
 
-				public void Reset() { index = -1; }
-				public bool MoveNext() { return ++index < actors.Count; }
-				public readonly TraitPair<T> Current => new(actors[index], traits[index]);
-				readonly object System.Collections.IEnumerator.Current => Current;
+				public bool MoveNext() => ++index < container.traits.Count;
+
+				public TraitPair<T> Current
+				{
+					get
+					{
+						if (container.actors.Count == container.traits.Count)
+							return new(container.actors[index], container.traits[index]);
+
+						if (index >= end || version != container.version)
+						{
+							group = container.GroupAt(index, group);
+							end = container.Start(group + 1);
+							version = container.version;
+						}
+
+						return new(container.actors[group], container.traits[index]);
+					}
+				}
+
+				object System.Collections.IEnumerator.Current => Current;
 				public readonly void Dispose() { }
 			}
 
-			public void RemoveActor(uint actor)
+			// Tick and render callbacks walk paired spans. Only those queries need
+			// a flat owner list. Match the trait capacity so a callback that grows
+			// the lists replaces both backing arrays at the same time.
+			List<Actor> ActionOwners() => actionOwners ??= BuildActionOwners();
+
+			List<Actor> BuildActionOwners()
 			{
-				var actorsSpan = CollectionsMarshal.AsSpan(actors);
-				var startIndex = actorsSpan.BinarySearchMany(actor);
-				if (startIndex >= actorsSpan.Length || actorsSpan[startIndex].ActorID != actor)
-					return;
+				var result = new List<Actor>(traits.Capacity);
+				CollectionsMarshal.SetCount(result, traits.Count);
+				var owners = CollectionsMarshal.AsSpan(result);
+				for (var i = 0; i < actors.Count; i++)
+					owners[Start(i)..Start(i + 1)].Fill(actors[i]);
 
-				var endIndex = startIndex + 1;
-				while (endIndex < actorsSpan.Length && actorsSpan[endIndex].ActorID == actor)
-					endIndex++;
-
-				var count = endIndex - startIndex;
-				actors.RemoveRange(startIndex, count);
-				traits.RemoveRange(startIndex, count);
+				return result;
 			}
 
 			public void ApplyToAll(Action<Actor, T> action)
 			{
-				var actorsSpan = CollectionsMarshal.AsSpan(actors);
-				var traitsSpan = CollectionsMarshal.AsSpan(traits);
+				Apply(action, CollectionsMarshal.AsSpan(ActionOwners()), CollectionsMarshal.AsSpan(traits));
+			}
 
+			static void Apply(Action<Actor, T> action, Span<Actor> actorsSpan, Span<T> traitsSpan)
+			{
 				for (var i = 0; i < actorsSpan.Length; i++)
 					action(actorsSpan[i], traitsSpan[i]);
 			}
 
 			public void ApplyToAllTimed(Action<Actor, T> action, string text)
 			{
-				var start = PerfTickLogger.GetTimestamp();
-				var actorsSpan = CollectionsMarshal.AsSpan(actors);
+				var actorsSpan = CollectionsMarshal.AsSpan(ActionOwners());
 				var traitsSpan = CollectionsMarshal.AsSpan(traits);
+				var start = PerfTickLogger.GetTimestamp();
+				if (start == PerfTickLogger.TimestampDisabled)
+				{
+					Apply(action, actorsSpan, traitsSpan);
+					return;
+				}
 
 				for (var i = 0; i < actorsSpan.Length; i++)
 				{

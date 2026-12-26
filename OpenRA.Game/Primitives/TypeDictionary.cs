@@ -12,16 +12,28 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Linq;
+using System.Runtime.CompilerServices;
 
 namespace OpenRA.Primitives
 {
 	public class TypeDictionary : IEnumerable<object>
 	{
-		static readonly Func<Type, ITypeContainer> CreateTypeContainer = t =>
-			(ITypeContainer)typeof(TypeContainer<>).MakeGenericType(t).GetConstructor(Type.EmptyTypes).Invoke(null);
+		// Reuse only type metadata. The lists and their contents belong to one dictionary.
+		static readonly ConditionalWeakTable<Type, Type[]> Keys = new();
+		static readonly ConditionalWeakTable<Type, IListFactory> Factories = new();
 
-		readonly Dictionary<Type, ITypeContainer> data;
+		readonly Dictionary<Type, IList> data;
+
+		internal static ReadOnlySpan<Type> KeysFor(Type type)
+		{
+			return Keys.GetValue(type, static t => [.. t.GetInterfaces(), .. t.BaseTypes()]);
+		}
+
+		static IListFactory FactoryFor(Type type)
+		{
+			return Factories.GetValue(type, static t =>
+				(IListFactory)Activator.CreateInstance(typeof(ListFactory<>).MakeGenericType(t)));
+		}
 
 		public TypeDictionary()
 		{
@@ -30,27 +42,19 @@ namespace OpenRA.Primitives
 
 		public TypeDictionary(TypeDictionary cloneFrom)
 		{
-			data = cloneFrom.data.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.Clone());
-		}
-
-		ITypeContainer InnerGet(Type t)
-		{
-			return data.GetOrAdd(t, CreateTypeContainer);
+			data = new Dictionary<Type, IList>(cloneFrom.data.Count);
+			foreach (var kvp in cloneFrom.data)
+				data.Add(kvp.Key, FactoryFor(kvp.Key).Clone(kvp.Value));
 		}
 
 		public void Add(object val)
 		{
-			var t = val.GetType();
+			var keys = KeysFor(val.GetType());
+			if (data.Count == 0)
+				data.EnsureCapacity(keys.Length);
 
-			foreach (var i in t.GetInterfaces())
-				InnerAdd(i, val);
-			foreach (var tt in t.BaseTypes())
-				InnerAdd(tt, val);
-		}
-
-		void InnerAdd(Type t, object val)
-		{
-			InnerGet(t).Add(val);
+			foreach (var type in keys)
+				data.GetOrAdd(type, static t => FactoryFor(t).Create()).Add(val);
 		}
 
 		public bool Contains<T>()
@@ -82,7 +86,7 @@ namespace OpenRA.Primitives
 				return default;
 			}
 
-			var list = ((TypeContainer<T>)container).Objects;
+			var list = (List<T>)container;
 			if (list.Count > 1)
 				throw new InvalidOperationException($"TypeDictionary contains multiple instances of type `{typeof(T)}`");
 			return list[0];
@@ -91,18 +95,14 @@ namespace OpenRA.Primitives
 		public IReadOnlyCollection<T> WithInterface<T>()
 		{
 			if (data.TryGetValue(typeof(T), out var container))
-				return ((TypeContainer<T>)container).Objects;
+				return (List<T>)container;
 			return [];
 		}
 
 		public void Remove<T>(T val)
 		{
-			var t = val.GetType();
-
-			foreach (var i in t.GetInterfaces())
-				InnerRemove(i, val);
-			foreach (var tt in t.BaseTypes())
-				InnerRemove(tt, val);
+			foreach (var type in KeysFor(val.GetType()))
+				InnerRemove(type, val);
 		}
 
 		void InnerRemove(Type t, object val)
@@ -118,8 +118,8 @@ namespace OpenRA.Primitives
 		public void TrimExcess()
 		{
 			data.TrimExcess();
-			foreach (var t in data.Keys)
-				InnerGet(t).TrimExcess();
+			foreach (var kvp in data)
+				FactoryFor(kvp.Key).TrimExcess(kvp.Value);
 		}
 
 		public IEnumerator<object> GetEnumerator()
@@ -132,40 +132,23 @@ namespace OpenRA.Primitives
 			return GetEnumerator();
 		}
 
-		interface ITypeContainer
+		// The runtime type is only known when indexing the object. Use one factory per
+		// type so that typed reads can still return the original live List<T> directly.
+		interface IListFactory
 		{
-			int Count { get; }
-			void Add(object value);
-			void Remove(object value);
-			void TrimExcess();
-			ITypeContainer Clone();
+			IList Create();
+			IList Clone(IList list);
+			void TrimExcess(IList list);
 		}
 
-		sealed class TypeContainer<T> : ITypeContainer
+		sealed class ListFactory<T> : IListFactory
 		{
-			public List<T> Objects { get; private init; } = [];
+			// Most concrete types have a single entry, especially in actor initializers.
+			public IList Create() => new List<T>(1);
 
-			public int Count => Objects.Count;
+			public IList Clone(IList list) => new List<T>((List<T>)list);
 
-			public void Add(object value)
-			{
-				Objects.Add((T)value);
-			}
-
-			public void Remove(object value)
-			{
-				Objects.Remove((T)value);
-			}
-
-			public void TrimExcess()
-			{
-				Objects.TrimExcess();
-			}
-
-			public ITypeContainer Clone()
-			{
-				return new TypeContainer<T>() { Objects = Objects.ToList() };
-			}
+			public void TrimExcess(IList list) => ((List<T>)list).TrimExcess();
 		}
 	}
 

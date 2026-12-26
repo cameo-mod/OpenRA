@@ -606,6 +606,75 @@ TestB:
 			Assert.That(5, Is.EqualTo(result.Location.Line));
 		}
 
+		[TestCase(TestName = "Inherited subtrees preserve order, source locations and later overrides")]
+		public void ResolvedSubtrees()
+		{
+			const string Yaml =
+@"Fields:
+	First: one
+	Second: two
+Base:
+	Group:
+		Inherits: Fields
+		-First:
+		Third: three
+Left:
+	Inherits: Base
+Right:
+	Inherits: Base
+	Group:
+		Second: changed
+		Fourth: four
+";
+
+			var result = MiniYaml.Merge([MiniYaml.FromString(Yaml, "source")]);
+			var left = result.Single(n => n.Key == "Left").Value.NodeWithKey("Group");
+			var right = result.Single(n => n.Key == "Right").Value.NodeWithKey("Group");
+
+			Assert.That(left.Location.Line, Is.EqualTo(5));
+			Assert.That(left.Value.Nodes.Select(n => n.Key), Is.EqualTo(["Second", "Third"]));
+			Assert.That(left.Value.Nodes[0].Value.Value, Is.EqualTo("two"));
+			Assert.That(left.Value.Nodes[0].Location.Line, Is.EqualTo(3));
+			Assert.That(right.Value.Nodes.Select(n => n.Key), Is.EqualTo(["Second", "Third", "Fourth"]));
+			Assert.That(right.Value.Nodes[0].Value.Value, Is.EqualTo("changed"));
+			Assert.That(right.Value.Nodes[0].Location.Line, Is.EqualTo(14));
+		}
+
+		[TestCase(TestName = "Top-level inheritance and removal still apply after resolving children")]
+		public void TopLevelDirectives()
+		{
+			const string Yaml =
+@"Base:
+	Item:
+		Value: first
+Inherits@root: Base
+-Base:
+Item:
+	Next: second
+";
+
+			var result = MiniYaml.Merge([MiniYaml.FromString(Yaml, "root")]);
+			var item = result.Single();
+			Assert.That(item.Key, Is.EqualTo("Item"));
+			Assert.That(item.Value.Nodes.Select(n => n.Key), Is.EqualTo(["Value", "Next"]));
+			Assert.That(item.Value.Nodes[0].Value.Value, Is.EqualTo("first"));
+		}
+
+		[TestCase(TestName = "A new subtree must still report invalid nested removals")]
+		public void NestedRemovalFailure()
+		{
+			const string Yaml =
+@"Base:
+	Group:
+		-Missing:
+Derived:
+	Inherits: Base
+";
+
+			var exception = Assert.Throws<YamlException>(() => MiniYaml.Merge([MiniYaml.FromString(Yaml, "invalid")]));
+			Assert.That(exception.Message, Does.Contain("invalid:3").And.Contain("Missing"));
+		}
+
 		[TestCase(TestName = "Duplicated nodes are correctly merged")]
 		public void TestSelfMerging()
 		{
