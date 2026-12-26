@@ -66,17 +66,8 @@ namespace OpenRA
 
 		public void AddTrait(Actor actor, object val)
 		{
-			var t = val.GetType();
-
-			foreach (var i in t.GetInterfaces())
-				InnerAdd(actor, i, val);
-			foreach (var tt in t.BaseTypes())
-				InnerAdd(actor, tt, val);
-		}
-
-		void InnerAdd(Actor actor, Type t, object val)
-		{
-			InnerGet(t).Add(actor, val);
+			foreach (var type in TypeDictionary.KeysFor(val.GetType()))
+				InnerGet(type).Add(actor, val);
 		}
 
 		static void CheckDestroyed(Actor actor)
@@ -157,8 +148,17 @@ namespace OpenRA
 
 			public void Add(Actor actor, object trait)
 			{
-				var actorsSpan = CollectionsMarshal.AsSpan(actors);
-				var insertIndex = actorsSpan.BinarySearchMany(actor.ActorID + 1);
+				// Actors normally register in ID order. A late trait on an older actor must
+				// still follow all traits already registered for that ID.
+				var next = actor.ActorID + 1;
+				if (actors.Count == 0 || actors[^1].ActorID < next)
+				{
+					actors.Add(actor);
+					traits.Add((T)trait);
+					return;
+				}
+
+				var insertIndex = CollectionsMarshal.AsSpan(actors).BinarySearchMany(next);
 				actors.Insert(insertIndex, actor);
 				traits.Insert(insertIndex, (T)trait);
 			}

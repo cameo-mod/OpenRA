@@ -24,7 +24,7 @@ namespace OpenRA.Primitives
 
 		readonly Dictionary<Type, IList> data;
 
-		static Type[] KeysFor(Type type)
+		internal static ReadOnlySpan<Type> KeysFor(Type type)
 		{
 			return Keys.GetValue(type, static t => [.. t.GetInterfaces(), .. t.BaseTypes()]);
 		}
