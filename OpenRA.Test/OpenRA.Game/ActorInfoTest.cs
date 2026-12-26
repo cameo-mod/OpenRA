@@ -38,6 +38,67 @@ namespace OpenRA.Test
 	[TestFixture]
 	sealed class ActorInfoTest
 	{
+		interface IProvider<out T> : ITraitInfoInterface { }
+		sealed class SpecificProvider : MockTraitInfo, IProvider<string> { }
+		sealed class Consumer : MockTraitInfo, Requires<IProvider<object>> { }
+
+		[Test]
+		public void AcceptsAnAssignableProviderWithoutAnExactTypeIndex()
+		{
+			var consumer = new Consumer();
+			var provider = new SpecificProvider();
+			var actor = new ActorInfo("test", consumer, provider);
+
+			Assert.That(actor.TraitsInConstructOrder(), Is.EqualTo(new TraitInfo[] { provider, consumer }));
+		}
+
+
+		[Test]
+		public void ResolvesWholeRoundsInSourceOrderAfterEveryMatchingProvider()
+		{
+			var a = new MockAInfo();
+			var b1 = new MockBInfo();
+			var b2 = new MockBInfo();
+			var c = new MockCInfo();
+			var g1 = new MockGInfo();
+			var g2 = new MockGInfo();
+			var h = new MockHInfo();
+			var i = new MockIInfo();
+			var actor = new ActorInfo("test", i, b1, g1, c, a, g2, h, b2);
+
+			var result = actor.TraitsInConstructOrder();
+			Assert.That(result, Is.EqualTo(new TraitInfo[] { a, g1, g2, b1, b2, c, h, i }));
+			Assert.That(actor.TraitsInConstructOrder(), Is.SameAs(result));
+		}
+
+		[Test]
+		public void RepeatedTraitInstancesRetainEveryOccurrence()
+		{
+			var a = new MockAInfo();
+			var b = new MockBInfo();
+			var c = new MockCInfo();
+			var actor = new ActorInfo("test", b, a, c, b, a);
+
+			Assert.That(actor.TraitsInConstructOrder(), Is.EqualTo(new TraitInfo[] { a, a, b, b, c }));
+		}
+
+		[Test]
+		public void DependencyAvailabilityIsLocalToTheActorDefinition()
+		{
+			var a = new MockAInfo();
+			var b = new MockBInfo();
+			var i = new MockIInfo();
+			var c = new MockCInfo();
+			var withProvider = new ActorInfo("with", i, c, b, a);
+			var withoutProvider = new ActorInfo("without", i, b, a);
+			var missing = new ActorInfo("missing", b);
+
+			Assert.That(withProvider.TraitsInConstructOrder(), Is.EqualTo(new TraitInfo[] { a, b, c, i }));
+			Assert.That(withoutProvider.TraitsInConstructOrder(), Is.EqualTo(new TraitInfo[] { a, i, b }));
+			Assert.Throws<YamlException>(() => missing.TraitsInConstructOrder());
+			Assert.Throws<YamlException>(() => missing.TraitsInConstructOrder());
+		}
+
 		[TestCase(TestName = "Trait ordering sorts in dependency order correctly")]
 		public void TraitOrderingSortsCorrectly()
 		{
