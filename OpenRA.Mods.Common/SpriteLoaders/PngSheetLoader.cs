@@ -15,6 +15,7 @@ using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Threading;
 using OpenRA.FileFormats;
 using OpenRA.Graphics;
 using OpenRA.Primitives;
@@ -33,14 +34,75 @@ namespace OpenRA.Mods.Common.SpriteLoaders
 
 	public class PngSheetLoader : ISpriteLoader
 	{
-		sealed class PngSheetFrame : ISpriteFrame
+		sealed class PngSheetFrame : IStridedSpriteFrame
 		{
-			public SpriteFrameType Type { get; set; }
-			public Size Size { get; set; }
-			public Size FrameSize { get; set; }
-			public Vector2 Offset { get; set; }
-			public byte[] Data { get; set; }
+			readonly int start;
+			readonly int stride;
+			readonly int rowBytes;
+			volatile byte[] sheet;
+			byte[] data;
+
+			public SpriteFrameType Type { get; }
+			public Size Size { get; }
+			public Size FrameSize => Size;
+			public Vector2 Offset { get; }
 			public bool DisableExportPadding => false;
+
+			public PngSheetFrame(Png png, Rectangle region, Vector2 offset, bool shareSheet, bool onlyFrame)
+			{
+				Size = region.Size;
+				Offset = offset;
+				Type = png.Type;
+				stride = png.Width * png.PixelStride;
+				start = region.Y * stride + region.X * png.PixelStride;
+				rowBytes = Size.Width * png.PixelStride;
+
+				if (onlyFrame && region == new Rectangle(0, 0, png.Width, png.Height))
+					data = png.Data;
+				else if (shareSheet)
+					sheet = png.Data;
+				else
+					data = CopyRegion(png.Data);
+			}
+
+			byte[] CopyRegion(byte[] source)
+			{
+				var result = new byte[rowBytes * Size.Height];
+				for (var y = 0; y < Size.Height; y++)
+					Array.Copy(source, start + y * stride, result, y * rowBytes, rowBytes);
+
+				return result;
+			}
+
+			// Consumers that request a mutable, tightly packed buffer must get their own
+			// copy. Subsequent atlas uploads must see that copy, including any changes.
+			public byte[] Data
+			{
+				get
+				{
+					var source = sheet;
+					if (source != null)
+					{
+						Interlocked.CompareExchange(ref data, CopyRegion(source), null);
+						sheet = null;
+					}
+
+					return data;
+				}
+			}
+
+			public ReadOnlySpan<byte> GetPixelData(out int rowPadding)
+			{
+				var source = sheet;
+				if (source == null)
+				{
+					rowPadding = 0;
+					return data;
+				}
+
+				rowPadding = stride - rowBytes;
+				return source.AsSpan(start, (Size.Height - 1) * stride + rowBytes);
+			}
 		}
 
 		public bool TryParseSprite(Stream s, string filename, out ISpriteFrame[] frames, out TypeDictionary metadata)
@@ -55,30 +117,24 @@ namespace OpenRA.Mods.Common.SpriteLoaders
 			List<Rectangle> frameRegions;
 			List<Vector2> frameOffsets;
 
-			// Prefer manual defined regions over auto sliced regions.
+			// Only share regular grids that declare at least half the source pixels.
+			// A sequence can still use fewer frames than the sheet declares.
+			var shareSheet = false;
 			if (png.EmbeddedData.Any(meta => meta.Key.StartsWith("Frame[", StringComparison.Ordinal)))
 				RegionsFromFrames(png, out frameRegions, out frameOffsets);
 			else
+			{
 				RegionsFromSlices(png, out frameRegions, out frameOffsets);
+				if (frameRegions.Count > 1)
+				{
+					var first = frameRegions[0];
+					shareSheet = 2L * first.Width * first.Height * frameRegions.Count >= (long)png.Width * png.Height;
+				}
+			}
 
 			frames = new ISpriteFrame[frameRegions.Count];
-			var stride = png.PixelStride;
 			for (var i = 0; i < frames.Length; i++)
-			{
-				var frameStart = frameRegions[i].X + frameRegions[i].Y * png.Width;
-				var frameSize = new Size(frameRegions[i].Width, frameRegions[i].Height);
-				frames[i] = new PngSheetFrame()
-				{
-					Size = frameSize,
-					FrameSize = frameSize,
-					Offset = frameOffsets[i],
-					Data = new byte[frameRegions[i].Width * frameRegions[i].Height * stride],
-					Type = png.Type
-				};
-
-				for (var y = 0; y < frames[i].Size.Height; y++)
-					Array.Copy(png.Data, (frameStart + y * png.Width) * stride, frames[i].Data, y * frames[i].Size.Width * stride, frames[i].Size.Width * stride);
-			}
+				frames[i] = new PngSheetFrame(png, frameRegions[i], frameOffsets[i], shareSheet, frames.Length == 1);
 
 			metadata =
 			[

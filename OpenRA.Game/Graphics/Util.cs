@@ -97,6 +97,11 @@ namespace OpenRA.Graphics
 
 		public static void FastCopyIntoChannel(Sprite dest, byte[] src, SpriteFrameType srcType, bool premultiplied = false)
 		{
+			FastCopyIntoChannel(dest, src, srcType, premultiplied, 0);
+		}
+
+		internal static void FastCopyIntoChannel(Sprite dest, ReadOnlySpan<byte> src, SpriteFrameType srcType, bool premultiplied, int rowPadding)
+		{
 			var destData = dest.Sheet.GetData();
 			var stride = dest.Sheet.Size.Width;
 			var x = dest.Bounds.Left;
@@ -106,7 +111,7 @@ namespace OpenRA.Graphics
 
 			if (dest.Channel == TextureChannel.RGBA)
 			{
-				CopyIntoRgba(src, srcType, premultiplied, destData, x, y, width, height, stride);
+				CopyIntoRgba(src, srcType, premultiplied, destData, x, y, width, height, stride, rowPadding);
 			}
 			else
 			{
@@ -124,13 +129,14 @@ namespace OpenRA.Graphics
 						destOffset += 4;
 					}
 
+					srcOffset += rowPadding;
 					destOffset += destSkip;
 				}
 			}
 		}
 
 		static void CopyIntoRgba(
-			byte[] src, SpriteFrameType srcType, bool premultiplied, byte[] dest, int x, int y, int width, int height, int stride)
+			ReadOnlySpan<byte> src, SpriteFrameType srcType, bool premultiplied, byte[] dest, int x, int y, int width, int height, int stride, int rowPadding)
 		{
 			var si = 0;
 			var di = y * stride + x;
@@ -140,10 +146,9 @@ namespace OpenRA.Graphics
 			// Provide a fast past that just performs memory copies.
 			if (srcType == SpriteFrameType.Bgra32)
 			{
-				var s = MemoryMarshal.Cast<byte, uint>(src);
 				for (var h = 0; h < height; h++)
 				{
-					s[si..(si + width)].CopyTo(d[di..(di + width)]);
+					MemoryMarshal.Cast<byte, uint>(src.Slice(si, width * 4)).CopyTo(d[di..(di + width)]);
 
 					if (!premultiplied)
 					{
@@ -156,7 +161,7 @@ namespace OpenRA.Graphics
 						di -= width;
 					}
 
-					si += width;
+					si += width * 4 + rowPadding;
 					di += stride;
 				}
 
@@ -196,6 +201,7 @@ namespace OpenRA.Graphics
 					d[di++] = c.ToArgb();
 				}
 
+				si += rowPadding;
 				di += stride - width;
 			}
 		}

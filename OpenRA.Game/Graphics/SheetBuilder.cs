@@ -79,11 +79,18 @@ namespace OpenRA.Graphics
 
 		public Sprite Add(ISpriteFrame frame, bool premultiplied = false)
 		{
-			return Add(frame.Data, frame.Type, frame.Size, 0, frame.Offset.AsVector3(), premultiplied);
+			var padding = 0;
+			ReadOnlySpan<byte> pixels = frame is IStridedSpriteFrame strided ? strided.GetPixelData(out padding) : frame.Data;
+			return Add(pixels, frame.Type, frame.Size, 0, frame.Offset.AsVector3(), premultiplied, padding);
 		}
 
 		public Sprite Add(byte[] src, SpriteFrameType type, Size size, bool premultiplied = false) { return Add(src, type, size, 0, Vector3.Zero, premultiplied); }
 		public Sprite Add(byte[] src, SpriteFrameType type, Size size, float zRamp, in Vector3 spriteOffset, bool premultiplied = false)
+		{
+			return Add(src, type, size, zRamp, spriteOffset, premultiplied, 0);
+		}
+
+		Sprite Add(ReadOnlySpan<byte> src, SpriteFrameType type, Size size, float zRamp, in Vector3 spriteOffset, bool premultiplied, int rowPadding)
 		{
 			if (Current == null)
 			{
@@ -96,7 +103,7 @@ namespace OpenRA.Graphics
 				return new Sprite(Current, Rectangle.Empty, 0, spriteOffset, CurrentChannel, BlendMode.Alpha);
 
 			var rect = Allocate(size, zRamp, spriteOffset);
-			Util.FastCopyIntoChannel(rect, src, type, premultiplied);
+			Util.FastCopyIntoChannel(rect, src, type, premultiplied, rowPadding);
 			Current.CommitBufferedData(rect.Bounds);
 			return rect;
 		}
