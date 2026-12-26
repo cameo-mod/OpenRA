@@ -12,6 +12,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.InteropServices;
 
 namespace OpenRA.Traits
 {
@@ -195,11 +196,44 @@ namespace OpenRA.Traits
 
 		public bool IsInRange(WPos origin, WDist range)
 		{
-			if (Type == TargetType.Invalid)
-				return false;
+			// Target ranges are calculated in 2D, so ignore height differences.
+			switch (Type)
+			{
+				case TargetType.Actor:
+					return Actor.HasTargetablePositionInRange(origin, range.LengthSquared);
+				case TargetType.Terrain:
+					return CheckPositions(terrainPositions, origin, range.LengthSquared);
+				case TargetType.FrozenActor:
+					return AnyPositionInRange(FrozenActor.TargetablePositions ?? NoPositions, origin, range.LengthSquared);
+				default:
+					return false;
+			}
+		}
 
-			// Target ranges are calculated in 2D, so ignore height differences
-			return Positions.Any(t => (t - origin).HorizontalLengthSquared <= range.LengthSquared);
+		// HitShape returns a cached array. Frozen actors keep their visible positions in a list.
+		// Fall back to the provider's enumerator for custom or lazy collections.
+		internal static bool AnyPositionInRange(IEnumerable<WPos> positions, WPos origin, long rangeSquared)
+		{
+			if (positions is WPos[] array)
+				return CheckPositions(array, origin, rangeSquared);
+
+			if (positions is List<WPos> list && list.GetType() == typeof(List<WPos>))
+				return CheckPositions(CollectionsMarshal.AsSpan(list), origin, rangeSquared);
+
+			foreach (var position in positions)
+				if ((position - origin).HorizontalLengthSquared <= rangeSquared)
+					return true;
+
+			return false;
+		}
+
+		static bool CheckPositions(ReadOnlySpan<WPos> positions, WPos origin, long rangeSquared)
+		{
+			foreach (var position in positions)
+				if ((position - origin).HorizontalLengthSquared <= rangeSquared)
+					return true;
+
+			return false;
 		}
 
 		public override string ToString()
