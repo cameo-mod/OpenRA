@@ -120,6 +120,7 @@ namespace OpenRA
 		readonly IDefaultVisibility defaultVisibility;
 		readonly INotifyBecomingIdle[] becomingIdles;
 		readonly INotifyIdle[] tickIdles;
+		readonly ITargetablePositions[] targetablePositions;
 		readonly IEnumerable<WPos> enabledTargetableWorldPositions;
 		bool created;
 
@@ -202,7 +203,7 @@ namespace OpenRA
 				becomingIdles = becomingIdlesList.ToArray();
 				tickIdles = tickIdlesList.ToArray();
 				Targetables = targetablesList.ToArray();
-				var targetablePositions = targetablePositionsList.ToArray();
+				targetablePositions = targetablePositionsList.ToArray();
 				EnabledTargetablePositions = targetablePositions.Where(Exts.IsTraitEnabled);
 				enabledTargetableWorldPositions = EnabledTargetablePositions.SelectMany(tp => tp.TargetablePositions(this));
 				SyncHashes = syncHashesList.ToArray();
@@ -566,6 +567,20 @@ namespace OpenRA
 			// PERF: Avoid LINQ.
 			foreach (var targetable in Targetables)
 				if (targetable.TargetableBy(this, byActor))
+					return true;
+
+			return false;
+		}
+
+		internal bool HasTargetablePositionInRange(WPos origin, long rangeSquared)
+		{
+			// As in GetTargetablePositions, only fall back to the center if no provider is enabled.
+			// An enabled provider may legitimately return no positions.
+			if (!EnabledTargetablePositions.Any())
+				return (CenterPosition - origin).HorizontalLengthSquared <= rangeSquared;
+
+			foreach (var provider in targetablePositions)
+				if (provider.IsTraitEnabled() && Target.AnyPositionInRange(provider.TargetablePositions(this), origin, rangeSquared))
 					return true;
 
 			return false;
