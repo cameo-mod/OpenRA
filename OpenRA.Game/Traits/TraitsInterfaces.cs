@@ -314,6 +314,8 @@ namespace OpenRA.Traits
 
 	public interface ILoadsPalettes { void LoadPalettes(WorldRenderer wr); }
 	public interface ILoadsPlayerPalettes { void LoadPlayerPalettes(WorldRenderer wr, string playerName, Color playerColor, bool replaceExisting); }
+
+	/// <summary>AdjustPalette is called at most once per logic step: what it applies may only change in Tick or TickRender.</summary>
 	public interface IPaletteModifier { void AdjustPalette(IReadOnlyDictionary<string, MutablePalette> b); }
 
 	[RequireExplicitImplementation]

@@ -35,6 +35,7 @@ namespace OpenRA.Graphics
 
 		readonly HashSet<Actor> onScreenActors = [];
 		readonly HardwarePalette palette = new();
+		bool paletteModifiersAdvanced = true;
 		readonly Dictionary<string, PaletteReference> palettes = [];
 		readonly IRenderTerrain terrainRenderer;
 		readonly Lazy<DebugVisualizations> debugVis;
@@ -390,9 +391,19 @@ namespace OpenRA.Graphics
 			preparedAnnotationRenderables.Clear();
 		}
 
+		/// <summary>Called once per logic step, after the traits have ticked: the palette modifiers may have new values.</summary>
+		internal void PaletteModifiersAdvanced() => paletteModifiersAdvanced = true;
+
 		public void RefreshPalette()
 		{
-			palette.ApplyModifiers(World.WorldActor.TraitsImplementing<IPaletteModifier>());
+			// PERF: the modifiers only advance in Tick and TickRender, so between two logic steps the result is the same.
+			// Working it out and uploading the whole table for every drawn frame was a large part of the frame.
+			if (paletteModifiersAdvanced || palette.Stale)
+			{
+				palette.ApplyModifiers(World.WorldActor.TraitsImplementing<IPaletteModifier>());
+				paletteModifiersAdvanced = false;
+			}
+
 			Game.Renderer.SetPalette(palette);
 		}
 
