@@ -150,7 +150,7 @@ namespace OpenRA.Graphics
 
 		public int SessionCount => sessions.Count;
 
-		/// <summary>Bytes of all sheets that belong to a session: width x height x channels.</summary>
+		/// <summary>Texture capacity of all sheets that belong to a session, counted once per sheet.</summary>
 		public long ResidentBytes
 		{
 			get
@@ -218,7 +218,7 @@ namespace OpenRA.Graphics
 
 				session = currentSession;
 				session.Sheets.Add(sheet);
-				session.Bytes += (long)sheet.Size.Width * sheet.Size.Height * (sheet.Type == SheetType.BGRA ? 4 : 1);
+				session.Bytes += sheet.TextureBytes;
 				sessionsBySheet[sheet] = session;
 			}
 

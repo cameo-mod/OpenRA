@@ -29,7 +29,7 @@ namespace OpenRA.Test
 	sealed class SpriteCachePoolTest
 	{
 		// Every load that packs something opens one new 64x64 indexed sheet.
-		const long SheetBytes = 64 * 64;
+		const long SheetBytes = 64 * 64 * 4;
 
 		static readonly MiniYamlNode.SourceLocation Location = new("test", 1);
 
@@ -219,6 +219,55 @@ namespace OpenRA.Test
 			var fs = new FakeFileSystem();
 			fs.Indexed.With("a.shp", 1).With("b.shp", 2).With("c.shp", 3).With("d.shp", 4);
 			return fs;
+		}
+
+		[Test]
+		public void AtlasCapacityCountsAllFourIndexedChannelsOncePerSheet()
+		{
+			using var pool = new SpriteCachePool(8, 4, bgraSheetMargin: 0, indexedSheetMargin: 0);
+			pool.BeginLoad();
+			var indexed = pool.GetOrCreateSheetBuilder(SheetType.Indexed);
+			var color = pool.GetOrCreateSheetBuilder(SheetType.BGRA);
+			var size = new Size(4, 4);
+			var first = indexed.Allocate(size);
+			pool.NoteUsed(first);
+			var bytes = first.Sheet.GetData().LongLength;
+			Assert.That(pool.ResidentBytes, Is.EqualTo(bytes));
+
+			for (var i = 1; i < 4; i++)
+			{
+				var channel = indexed.Allocate(size);
+				Assert.That(channel.Sheet, Is.SameAs(first.Sheet));
+				Assert.That((int)channel.Channel, Is.EqualTo(i));
+				pool.NoteUsed(channel);
+				Assert.That(pool.ResidentBytes, Is.EqualTo(bytes));
+			}
+
+			var next = indexed.Allocate(size);
+			Assert.That(next.Sheet, Is.Not.SameAs(first.Sheet));
+			pool.NoteUsed(next);
+			Assert.That(pool.ResidentBytes, Is.EqualTo(2 * bytes));
+
+			var bgra = color.Allocate(size);
+			pool.NoteUsed(bgra);
+			pool.NoteUsed(first);
+			Assert.That(pool.ResidentBytes, Is.EqualTo(2 * bytes + bgra.Sheet.GetData().LongLength));
+		}
+
+		[Test]
+		public void IndexedBudgetOnlyDropsAnEligibleSheetAboveTheLimit()
+		{
+			using var pool = new SpriteCachePool(64, 64) { BudgetBytes = 2 * SheetBytes };
+			var fs = FourFiles();
+			var a = LoadFiles(pool, fs, true, "a.shp")[0][0];
+			var b = LoadFiles(pool, fs, true, "b.shp")[0][0];
+			LoadFiles(pool, fs, true, "b.shp");
+			Assert.That(LiveSheets(pool), Is.EquivalentTo([a.Sheet, b.Sheet]));
+
+			pool.BudgetBytes--;
+			Assert.That(LoadFiles(pool, fs, true, "b.shp")[0][0], Is.SameAs(b));
+			Assert.That(LiveSheets(pool), Is.EquivalentTo([b.Sheet]));
+			Assert.That(pool.ResidentBytes, Is.EqualTo(SheetBytes));
 		}
 
 		[TestCase(TestName = "Budget 0 never drops a session")]
