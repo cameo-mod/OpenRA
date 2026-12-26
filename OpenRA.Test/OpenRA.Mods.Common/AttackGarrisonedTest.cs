@@ -57,6 +57,9 @@ namespace OpenRA.Test
 
 			protected override object Invoke(MethodInfo method, object[] args)
 			{
+				if (method.Name == "get_LargestActorRadius")
+					return new WDist(100); // Matches the fixture's circular hit shapes.
+
 				if (method.Name != "ActorsInBox")
 					throw new NotSupportedException(method.Name);
 

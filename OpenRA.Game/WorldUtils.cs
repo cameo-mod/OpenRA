@@ -11,7 +11,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using OpenRA.Support;
 using OpenRA.Traits;
 
@@ -70,8 +69,14 @@ namespace OpenRA
 		{
 			// Target ranges are calculated in 2D, so ignore height differences
 			var vec = new WVec(r, r, WDist.Zero);
-			return world.ActorMap.ActorsInBox(origin - vec, origin + vec).Where(
-				a => (a.CenterPosition - origin).HorizontalLengthSquared <= r.LengthSquared);
+			return InRange(world.ActorMap.ActorsInBox(origin - vec, origin + vec), origin, r.LengthSquared);
+
+			static IEnumerable<Actor> InRange(IEnumerable<Actor> candidates, WPos center, long radiusSquared)
+			{
+				foreach (var actor in candidates)
+					if ((actor.CenterPosition - center).HorizontalLengthSquared <= radiusSquared)
+						yield return actor;
+			}
 		}
 
 		public static bool ContainsTemporaryBlocker(this World world, CPos cell, Actor ignoreActor = null)

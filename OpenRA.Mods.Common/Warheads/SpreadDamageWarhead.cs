@@ -127,7 +127,7 @@ namespace OpenRA.Mods.Common.Warheads
 				if (falloffDistance > effectiveRange[^1].Length)
 					continue;
 
-				var localModifiers = args.DamageModifiers.Append(GetDamageFalloff(falloffDistance));
+				var falloff = GetDamageFalloff(falloffDistance);
 				var impactOrientation = args.ImpactOrientation;
 
 				// If a warhead lands outside the victim's HitShape, we need to calculate the vertical and horizontal impact angles
@@ -141,7 +141,7 @@ namespace OpenRA.Mods.Common.Warheads
 
 				var updatedWarheadArgs = new WarheadArgs(args)
 				{
-					DamageModifiers = localModifiers.ToArray(),
+					DamageModifiers = [.. args.DamageModifiers, falloff],
 					ImpactOrientation = impactOrientation,
 				};
 

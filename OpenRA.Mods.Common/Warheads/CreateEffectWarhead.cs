@@ -10,7 +10,6 @@
 #endregion
 
 using System.Collections.Immutable;
-using System.Linq;
 using OpenRA.GameRules;
 using OpenRA.Mods.Common.Effects;
 using OpenRA.Mods.Common.Traits;
@@ -82,8 +81,7 @@ namespace OpenRA.Mods.Common.Warheads
 				if (!AffectsParent && victim == firedBy)
 					continue;
 
-				var activeShapes = victim.TraitsImplementing<HitShape>().Where(t => !t.IsTraitDisabled);
-				if (!activeShapes.Any(s => s.DistanceFromEdge(victim, pos).Length <= 0))
+				if (!Overlaps(victim, pos))
 					continue;
 
 				if (IsValidAgainst(victim, firedBy))
@@ -93,6 +91,15 @@ namespace OpenRA.Mods.Common.Warheads
 			}
 
 			return anyInvalidActor ? ImpactActorType.Invalid : ImpactActorType.None;
+
+			static bool Overlaps(Actor actor, WPos position)
+			{
+				foreach (var shape in actor.TraitsImplementing<HitShape>())
+					if (!shape.IsTraitDisabled && shape.DistanceFromEdge(actor, position).Length <= 0)
+						return true;
+
+				return false;
+			}
 		}
 
 		// ActorTypeAtImpact already checks AffectsParent beforehand, to avoid parent HitShape look-ups
