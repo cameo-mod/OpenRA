@@ -36,6 +36,9 @@ namespace OpenRA
 		TraitInfo[] constructOrderCache = null;
 
 		public ActorInfo(ObjectCreator creator, string name, MiniYaml node)
+			: this(creator, name, node, null) { }
+
+		internal ActorInfo(ObjectCreator creator, string name, MiniYaml node, Func<ObjectCreator, MiniYamlNode, TraitInfo> loadTrait)
 		{
 			try
 			{
@@ -47,7 +50,7 @@ namespace OpenRA
 					{
 						// HACK: The linter does not want to crash when a trait doesn't exist but only print an error instead
 						// LoadTraitInfo will only return null to signal us to abort here if the linter is running
-						var trait = LoadTraitInfo(creator, t.Key, t.Value);
+						var trait = loadTrait == null ? LoadTraitInfo(creator, t.Key, t.Value) : loadTrait(creator, t);
 						if (trait != null)
 							traits.Add(trait);
 					}
@@ -73,7 +76,7 @@ namespace OpenRA
 			traits.TrimExcess();
 		}
 
-		static TraitInfo LoadTraitInfo(ObjectCreator creator, string traitName, MiniYaml my)
+		internal static TraitInfo LoadTraitInfo(ObjectCreator creator, string traitName, MiniYaml my)
 		{
 			if (!string.IsNullOrEmpty(my.Value))
 				throw new YamlException($"Junk value `{my.Value}` on trait node {traitName}");
