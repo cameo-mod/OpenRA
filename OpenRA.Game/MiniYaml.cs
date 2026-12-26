@@ -419,17 +419,20 @@ namespace OpenRA
 				.Where(n => n.Key != null)
 				.ToDictionary(n => n.Key, n => n.Value);
 
-			var resolved = new Dictionary<string, MiniYaml>(tree.Count);
+			var resolved = new List<MiniYamlNode>(tree.Count);
+			var allPlain = true;
 			foreach (var kv in tree)
 			{
-				// Inheritance is tracked from parent->child, but not from child->parentsiblings.
-				var inherited = ImmutableDictionary<string, MiniYamlNode.SourceLocation>.Empty.Add(kv.Key, default);
-				var children = ResolveInherits(kv.Value, tree, inherited);
-				resolved.Add(kv.Key, new MiniYaml(kv.Value.Value, children));
+				resolved.Add(new MiniYamlNode(kv.Key, ResolveTopLevel(kv.Key, kv.Value, tree, null)));
+				allPlain &= IsPlainTopLevelKey(kv.Key);
 			}
 
-			// Resolve any top-level removals (e.g. removing whole actor blocks)
-			var nodes = new MiniYaml("", resolved.Select(kv => new MiniYamlNode(kv.Key, kv.Value)));
+			// The tree already has unique keys and each child is fully resolved.
+			if (allPlain)
+				return resolved;
+
+			// Resolve any top-level removals or inheritance directives.
+			var nodes = new MiniYaml("", resolved);
 			var result = ResolveInherits(nodes, tree, []);
 			return result as List<MiniYamlNode> ?? result.ToList();
 		}
@@ -597,21 +600,16 @@ namespace OpenRA
 			return true;
 		}
 
-		// What Merge does for one plain top-level key: the resolve of its first loop, then the pass of its last step over the resolved node.
+		// Track inheritance from parent to child, independently for sibling branches.
 		static MiniYaml ResolveTopLevel(string key, MiniYaml value, Dictionary<string, MiniYaml> tree, HashSet<string> lookups)
 		{
 			var inherited = ImmutableDictionary<string, MiniYamlNode.SourceLocation>.Empty.Add(key, default);
 			var children = ResolveInherits(value, tree, inherited, lookups);
-			var merged = MergePartial(null, new MiniYaml(value.Value, children));
-			var nodes = ResolveInherits(merged, tree, ImmutableDictionary<string, MiniYamlNode.SourceLocation>.Empty, lookups);
-			if (!merged.Nodes.SequenceEqual(nodes))
-				merged = merged.WithNodes(nodes);
-
-			return merged;
+			return new MiniYaml(value.Value, children);
 		}
 
 		static void MergeIntoResolved(MiniYamlNode overrideNode, List<MiniYamlNode> existingNodes, HashSet<string> existingNodeKeys,
-			Dictionary<string, MiniYaml> tree, ImmutableDictionary<string, MiniYamlNode.SourceLocation> inherited, HashSet<string> lookups = null)
+			Dictionary<string, MiniYaml> tree, ImmutableDictionary<string, MiniYamlNode.SourceLocation> inherited, HashSet<string> lookups, bool alreadyResolved = false)
 		{
 			var existingNodeIndex = -1;
 			MiniYamlNode existingNode = null;
@@ -619,6 +617,13 @@ namespace OpenRA
 			{
 				existingNodeIndex = IndexOfKey(existingNodes, overrideNode.Key);
 				existingNode = existingNodes[existingNodeIndex];
+			}
+			else if (alreadyResolved || overrideNode.Value.Nodes.IsEmpty)
+			{
+				// An inherited result already has unique keys and no pending directives.
+				// A new leaf also has nothing to merge, validate or resolve.
+				existingNodes.Add(overrideNode);
+				return;
 			}
 
 			var value = MergePartial(existingNode?.Value, overrideNode.Value);
@@ -662,7 +667,7 @@ namespace OpenRA
 					}
 
 					foreach (var r in ResolveInherits(parent, tree, inherited, lookups))
-						MergeIntoResolved(r, resolved, resolvedKeys, tree, inherited, lookups);
+						MergeIntoResolved(r, resolved, resolvedKeys, tree, inherited, lookups, alreadyResolved: true);
 				}
 				else if (n.Key.StartsWith('-'))
 				{
