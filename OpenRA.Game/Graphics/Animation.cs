@@ -29,11 +29,15 @@ namespace OpenRA.Graphics
 		readonly Func<WAngle> facingFunc;
 		readonly Func<bool> paused;
 
+		enum Playback : byte { Stopped, Repeat, Once, Index, Direction }
+
 		int frame;
 		bool backwards;
 		bool tickAlways;
+		Playback playback;
 		int timeUntilNextFrame;
-		Action tickFunc;
+		Action onComplete;
+		Func<int> fetch;
 
 		public Animation(World world, string name)
 			: this(world, name, () => WAngle.Zero) { }
@@ -149,12 +153,9 @@ namespace OpenRA.Graphics
 			PlaySequence(sequenceName);
 
 			frame = 0;
-			tickFunc = () =>
-			{
-				++frame;
-				if (frame >= CurrentSequence.Length)
-					frame = 0;
-			};
+			playback = Playback.Repeat;
+			onComplete = null;
+			fetch = null;
 		}
 
 		public bool ReplaceAnim(string sequenceName)
@@ -175,16 +176,9 @@ namespace OpenRA.Graphics
 			PlaySequence(sequenceName);
 
 			frame = 0;
-			tickFunc = () =>
-			{
-				++frame;
-				if (frame >= CurrentSequence.Length)
-				{
-					frame = CurrentSequence.Length - 1;
-					tickFunc = null;
-					after?.Invoke();
-				}
-			};
+			playback = Playback.Once;
+			onComplete = after;
+			fetch = null;
 		}
 
 		public void PlayBackwardsThen(string sequenceName, Action after)
@@ -200,7 +194,9 @@ namespace OpenRA.Graphics
 			PlaySequence(sequenceName);
 
 			frame = func();
-			tickFunc = () => frame = func();
+			playback = Playback.Index;
+			onComplete = null;
+			fetch = func;
 		}
 
 		public void PlayFetchDirection(string sequenceName, Func<int> direction)
@@ -209,15 +205,49 @@ namespace OpenRA.Graphics
 			PlaySequence(sequenceName);
 
 			frame = 0;
-			tickFunc = () =>
-			{
-				var d = direction();
-				if (d > 0 && ++frame >= CurrentSequence.Length)
-					frame = 0;
+			playback = Playback.Direction;
+			onComplete = null;
+			fetch = direction;
+		}
 
-				if (d < 0 && --frame < 0)
-					frame = CurrentSequence.Length - 1;
-			};
+		void AdvanceFrame()
+		{
+			switch (playback)
+			{
+				case Playback.Repeat:
+					if (++frame >= CurrentSequence.Length)
+						frame = 0;
+
+					break;
+
+				case Playback.Once:
+					if (++frame >= CurrentSequence.Length)
+					{
+						frame = CurrentSequence.Length - 1;
+
+						// A completion callback may immediately start a new sequence.
+						playback = Playback.Stopped;
+						var completed = onComplete;
+						onComplete = null;
+						completed?.Invoke();
+					}
+
+					break;
+
+				case Playback.Index:
+					frame = fetch();
+					break;
+
+				case Playback.Direction:
+					var d = fetch();
+					if (d > 0 && ++frame >= CurrentSequence.Length)
+						frame = 0;
+
+					if (d < 0 && --frame < 0)
+						frame = CurrentSequence.Length - 1;
+
+					break;
+			}
 		}
 
 		public void Tick()
@@ -229,13 +259,13 @@ namespace OpenRA.Graphics
 		public void Tick(int t)
 		{
 			if (tickAlways)
-				tickFunc?.Invoke();
+				AdvanceFrame();
 			else
 			{
 				timeUntilNextFrame -= t;
 				while (timeUntilNextFrame <= 0)
 				{
-					tickFunc?.Invoke();
+					AdvanceFrame();
 					timeUntilNextFrame += CurrentSequenceTickOrDefault();
 				}
 			}

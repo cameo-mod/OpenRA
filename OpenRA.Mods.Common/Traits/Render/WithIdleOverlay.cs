@@ -165,9 +165,20 @@ namespace OpenRA.Mods.Common.Traits.Render
 			else
 				overlay.PlayRepeating(RenderSprites.NormalizeSequence(overlay, self.GetDamageState(), sequence));
 
+			var centered = info.Offset == WVec.Zero && followedBody == null;
 			WVec OverlayOffset()
 			{
-				var offset = body.LocalToWorld(info.Offset.Rotate(body.QuantizeOrientation(self.Orientation)));
+				var orientation = self.Orientation;
+				var facings = centered ? body.QuantizedFacings : 0;
+				if (facings != 0)
+				{
+					// Keep the lazy facing validation and the mod's facing calculation. Rotating
+					// a zero offset by the resulting yaw always gives a zero world offset.
+					body.QuantizeFacing(orientation.Yaw, facings);
+					return WVec.Zero;
+				}
+
+				var offset = body.LocalToWorld(info.Offset.Rotate(body.QuantizeOrientation(orientation)));
 				if (followedBody?.DefaultAnimation.CurrentSequence != null)
 					offset += WithIdleOverlayInfo.SpriteOffsetToWorld(self.World,
 						followedBody.DefaultAnimation.CurrentSequence.Scale * followedBody.DefaultAnimation.Image.Offset);
