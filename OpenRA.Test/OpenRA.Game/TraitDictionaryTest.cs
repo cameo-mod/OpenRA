@@ -93,6 +93,117 @@ namespace OpenRA.Test
 		}
 
 		[Test]
+		public void LocalEnumeratorSeesLateTraitsAndResetsToTheCurrentRange()
+		{
+			var dict = new TraitDictionary();
+			var first = CreateActor(0);
+			var middle = CreateActor(3);
+			var last = CreateActor(9);
+			var a = new Item();
+			var b = new Other();
+			dict.AddTrait(first, new Item());
+			dict.AddTrait(last, new Item());
+
+			using var it = dict.WithInterface<IMarker>(middle).GetEnumerator();
+			dict.AddTrait(middle, a);
+			Assert.That(it.MoveNext(), Is.True);
+			Assert.That(it.Current, Is.SameAs(a));
+
+			// A creation callback can add another matching trait to an older actor.
+			dict.AddTrait(middle, b);
+			Assert.That(it.MoveNext(), Is.True);
+			Assert.That(it.Current, Is.SameAs(b));
+			Assert.That(it.MoveNext(), Is.False);
+
+			dict.RemoveActor(first);
+			it.Reset();
+			Assert.That(it.MoveNext(), Is.True);
+			Assert.That(it.Current, Is.SameAs(a));
+			dict.RemoveActor(middle);
+			Assert.That(it.MoveNext(), Is.False);
+			Assert.That(dict.ActorsHavingTrait<IMarker>(), Is.EqualTo(new[] { last }));
+		}
+
+		[Test]
+		public void WorldQueriesKeepOrderAndStopAtTheFirstMatchPerActor()
+		{
+			var dict = new TraitDictionary();
+			var first = CreateActor(1);
+			var last = CreateActor(2);
+			var a = new Item();
+			var b = new Item();
+			var c = new Other();
+			var d = new Item();
+			dict.AddTrait(first, a);
+			dict.AddTrait(last, d);
+
+			using var it = dict.ActorsWithTrait<IMarker>().GetEnumerator();
+			Assert.That(it.MoveNext(), Is.True);
+			Assert.That(it.Current.Trait, Is.SameAs(a));
+			dict.AddTrait(first, b);
+			dict.AddTrait(first, c);
+			Assert.That(it.MoveNext(), Is.True);
+			Assert.That(it.Current.Trait, Is.SameAs(b));
+			Assert.That(it.Current.Actor, Is.SameAs(first));
+			var visits = new List<IMarker>();
+			var matches = dict.ActorsHavingTrait<IMarker>(t =>
+			{
+				visits.Add(t);
+				return t == b;
+			}).ToArray();
+
+			Assert.That(matches, Is.EqualTo(new[] { first }));
+			Assert.That(visits, Is.EqualTo(new IMarker[] { a, b, d }));
+			dict.RemoveActor(first);
+			it.Reset();
+			Assert.That(it.MoveNext(), Is.True);
+			Assert.That(it.Current.Actor, Is.SameAs(last));
+			Assert.That(it.Current.Trait, Is.SameAs(d));
+			Assert.That(it.MoveNext(), Is.False);
+		}
+
+		[Test]
+		public void NestedApplySeesRegistrationsAddedAfterTheOuterLoopStarted()
+		{
+			var dict = new TraitDictionary();
+			var first = CreateActor(1);
+			var last = CreateActor(2);
+			var added = new Other();
+			var a = new Item();
+			var b = new Other();
+			var c = new Item();
+			var d = new Other();
+			dict.AddTrait(first, a);
+			dict.AddTrait(first, b);
+			dict.AddTrait(last, c);
+			dict.AddTrait(last, d);
+
+			var outer = new List<IMarker>();
+			var inner = new List<IMarker>();
+			dict.ApplyToActorsWithTrait<IMarker>((_, t) =>
+			{
+				outer.Add(t);
+				if (t != a)
+					return;
+
+				dict.AddTrait(first, added);
+				dict.ApplyToActorsWithTrait<IMarker>((actor, value) =>
+				{
+					Assert.That(actor, Is.SameAs(value == c || value == d ? last : first));
+					inner.Add(value);
+				});
+			});
+
+			Assert.That(outer, Is.EqualTo(new IMarker[] { a, b, c, d }));
+			Assert.That(inner, Is.EqualTo(new IMarker[] { a, b, added, c, d }));
+			dict.RemoveActor(first);
+			dict.AddTrait(first, added);
+			outer.Clear();
+			dict.ApplyToActorsWithTrait<IMarker>((_, t) => outer.Add(t));
+			Assert.That(outer, Is.EqualTo(new IMarker[] { added, c, d }));
+		}
+
+		[Test]
 		public void OutOfOrderRegistrationsMatchAStableSortAfterRemovals()
 		{
 			var random = new Random(2793);
