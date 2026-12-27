@@ -15,6 +15,8 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using NUnit.Framework;
 using OpenRA.Mods.Common.Traits;
+using OpenRA.Primitives;
+using OpenRA.Traits;
 
 namespace OpenRA.Test
 {
@@ -23,23 +25,29 @@ namespace OpenRA.Test
 	{
 		const BindingFlags Fields = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
-		static (Actor Actor, ExternalCondition Condition) Fixture()
+		sealed class Watcher(string condition, int id, List<(int, int, int)> events) : IConditionTimerWatcher
 		{
-			var actor = (Actor)RuntimeHelpers.GetUninitializedObject(typeof(Actor));
-			foreach (var name in new[] { "conditionStates", "conditionTokens", "conditionCache" })
-			{
-				var field = typeof(Actor).GetField(name, Fields);
-				field.SetValue(actor, Activator.CreateInstance(field.FieldType));
-			}
+			string IConditionTimerWatcher.Condition => condition;
+			void IConditionTimerWatcher.Update(int duration, int remaining) => events.Add((id, duration, remaining));
+		}
 
-			typeof(Actor).GetField("nextConditionToken", Fields).SetValue(actor, 1);
+		static (Actor Actor, ExternalCondition Condition) Fixture(int sourceCap = 0, int totalCap = 0, params IConditionTimerWatcher[] watchers)
+		{
 			var world = (World)RuntimeHelpers.GetUninitializedObject(typeof(World));
+			typeof(World).GetField("TraitDict", Fields).SetValue(world, new TraitDictionary());
 			typeof(World).GetField("frameEndActions", Fields).SetValue(world, new Queue<Action<World>>());
-			typeof(Actor).GetField("World", Fields).SetValue(actor, world);
+			var actor = new Actor(world, null, new TypeDictionary());
+			foreach (var watcher in watchers)
+				actor.AddTrait(watcher);
 
 			var info = new ExternalConditionInfo();
 			typeof(ExternalConditionInfo).GetField(nameof(info.Condition), Fields).SetValue(info, "test-condition");
-			return (actor, new ExternalCondition(info));
+			typeof(ExternalConditionInfo).GetField(nameof(info.SourceCap), Fields).SetValue(info, sourceCap);
+			typeof(ExternalConditionInfo).GetField(nameof(info.TotalCap), Fields).SetValue(info, totalCap);
+			var condition = new ExternalCondition(info);
+			actor.AddTrait(condition);
+			actor.Initialize(false);
+			return (actor, condition);
 		}
 
 		static Dictionary<object, HashSet<int>> PermanentSources(ExternalCondition condition) =>
@@ -92,6 +100,100 @@ namespace OpenRA.Test
 			Assert.That(actor.TokenValid(timed), Is.False);
 			Assert.That(actor.TokenValid(permanent), Is.True);
 			Assert.That(actor.TokenValid(unrelatedPermanent), Is.True);
+		}
+
+		[Test]
+		public void IdleChecksAndReentryDoNotRequireAnyGrant()
+		{
+			var (actor, condition) = Fixture(1, 1);
+			Assert.That(condition.CanGrantCondition(null), Is.False);
+			Assert.That(condition.GrantCondition(actor, null), Is.EqualTo(Actor.InvalidConditionToken));
+			Assert.That(condition.TryRevokeCondition(actor, new object(), 1), Is.False);
+			((INotifyRemovedFromWorld)condition).RemovedFromWorld(actor);
+			((INotifyAddedToWorld)condition).AddedToWorld(actor);
+			Assert.That(condition.TickTimed(), Is.False);
+
+			var source = new object();
+			var permanent = condition.GrantCondition(actor, source);
+			Assert.That(condition.CanGrantCondition(source), Is.False);
+			Assert.That(condition.CanGrantCondition(new object()), Is.False);
+			Assert.That(condition.TryRevokeCondition(actor, source, permanent), Is.True);
+			Assert.That(condition.CanGrantCondition(source), Is.True);
+		}
+
+		[Test]
+		public void SourceCapReplacesItsOwnTimerBeforeCheckingTheTotalCap()
+		{
+			var (actor, condition) = Fixture(2, 3);
+			var a = new object();
+			var b = new object();
+			var permanent = condition.GrantCondition(actor, a);
+			var first = condition.GrantCondition(actor, a, 20);
+			var earliest = condition.GrantCondition(actor, b, 2);
+			var replacement = condition.GrantCondition(actor, a, 10);
+			Assert.That(actor.TokenValid(first), Is.False);
+			Assert.That(actor.TokenValid(earliest), Is.True);
+
+			var third = condition.GrantCondition(actor, new object(), 7);
+			Assert.That(actor.TokenValid(earliest), Is.False);
+			Assert.That(actor.TokenValid(permanent), Is.True);
+			Assert.That(actor.TokenValid(replacement), Is.True);
+			Assert.That(actor.TokenValid(third), Is.True);
+		}
+
+		[Test]
+		public void TotalCapEvictsTheNewestOfTwoEqualExpirations()
+		{
+			var (actor, condition) = Fixture(0, 2);
+			var source = new object();
+			var first = condition.GrantCondition(actor, source, 10, 4);
+			var second = condition.GrantCondition(actor, source, 4);
+			var third = condition.GrantCondition(actor, source, 8);
+			Assert.That(actor.TokenValid(first), Is.True);
+			Assert.That(actor.TokenValid(second), Is.False);
+			Assert.That(actor.TokenValid(third), Is.True);
+		}
+
+		[Test]
+		public void MatchingWatchersSeeTheLastTickAndExpiryAfterReentry()
+		{
+			var events = new List<(int, int, int)>();
+			var (actor, condition) = Fixture(0, 0,
+				new Watcher("test-condition", 1, events),
+				new Watcher("other", 2, events),
+				new Watcher("test-condition", 3, events));
+
+			var token = condition.GrantCondition(actor, new object(), 15, 5);
+			((INotifyRemovedFromWorld)condition).RemovedFromWorld(actor);
+			Assert.That(condition.TickTimed(), Is.False);
+			((INotifyAddedToWorld)condition).AddedToWorld(actor);
+			var tick = typeof(World).GetProperty(nameof(World.WorldTick), Fields);
+			tick.SetValue(actor.World, 5);
+			Assert.That(condition.TickTimed(), Is.True);
+			Assert.That(actor.TokenValid(token), Is.True);
+			tick.SetValue(actor.World, 6);
+			Assert.That(condition.TickTimed(), Is.False);
+			Assert.That(actor.TokenValid(token), Is.False);
+			Assert.That(events, Is.EqualTo(new[] { (1, 15, 0), (3, 15, 0), (1, 0, 0), (3, 0, 0) }));
+		}
+
+		[Test]
+		public void EqualSourcesSharePermanentTokensButHaveSeparateTimers()
+		{
+			var (actor, condition) = Fixture(1);
+			var source = new string('a', 2);
+			var equalSource = new string('a', 2);
+			var permanent = condition.GrantCondition(actor, source);
+			Assert.That(condition.CanGrantCondition(equalSource), Is.False);
+			Assert.That(condition.TryRevokeCondition(actor, equalSource, permanent), Is.True);
+
+			var first = condition.GrantCondition(actor, source, 10);
+			var second = condition.GrantCondition(actor, equalSource, 10);
+			Assert.That(actor.TokenValid(first), Is.True);
+			Assert.That(actor.TokenValid(second), Is.True);
+			Assert.That(condition.TryRevokeCondition(actor, equalSource, first), Is.False);
+			Assert.That(condition.TryRevokeCondition(actor, source, first), Is.True);
+			Assert.That(actor.TokenValid(second), Is.True);
 		}
 	}
 }

@@ -47,11 +47,40 @@ namespace OpenRA.Mods.Common.Traits
 
 	public class MusicPlaylist : INotifyActorDisposing, IGameOver, IPostWorldLoaded, INotifyGameLoaded
 	{
+		static MusicPlaylist menuPlaylist;
+
+		/// <summary>The playlist used while the menu has no world.</summary>
+		public static MusicPlaylist MenuPlaylist => menuPlaylist;
+
+		/// <summary>Starts menu music using the mod's default rules.</summary>
+		public static void StartMenuPlaylist(Ruleset rules)
+		{
+			if (rules == null || menuPlaylist != null)
+				return;
+
+			var info = rules.Actors.TryGetValue("world", out var worldInfo)
+				? worldInfo.TraitInfoOrDefault<MusicPlaylistInfo>()
+				: null;
+
+			menuPlaylist = new MusicPlaylist(null, info ?? new MusicPlaylistInfo(), rules);
+			menuPlaylist.PlayPreservingCurrentSong();
+		}
+
+		/// <summary>Releases the menu playlist without interrupting the current track.</summary>
+		public static void ReleaseMenuPlaylist()
+		{
+			var playlist = menuPlaylist;
+			menuPlaylist = null;
+			playlist?.Release();
+		}
+
 		readonly MusicPlaylistInfo info;
 		readonly World world;
+		Ruleset rules;
 
-		readonly MusicInfo[] random;
-		readonly MusicInfo[] playlist;
+		MusicInfo[] random;
+		MusicInfo[] playlist;
+		bool released;
 
 		public readonly bool IsMusicInstalled;
 		public readonly bool IsMusicAvailable;
@@ -66,26 +95,33 @@ namespace OpenRA.Mods.Common.Traits
 		MusicInfo currentBackgroundSong;
 
 		public MusicPlaylist(World world, MusicPlaylistInfo info)
+			: this(world, info, world?.Map?.Rules)
 		{
-			this.info = info;
-			this.world = world;
+		}
 
-			IsMusicInstalled = world.Map.Rules.InstalledMusic.Any();
+		MusicPlaylist(World world, MusicPlaylistInfo info, Ruleset rules)
+		{
+			this.info = info ?? new MusicPlaylistInfo();
+			this.world = world;
+			this.rules = rules;
+			playlist = random = Array.Empty<MusicInfo>();
+
+			IsMusicInstalled = rules != null && rules.InstalledMusic.Any();
 			if (!IsMusicInstalled)
 				return;
 
-			playlist = world.Map.Rules.InstalledMusic
+			playlist = rules.InstalledMusic
 				.Where(a => !a.Value.Hidden)
 				.Select(a => a.Value)
 				.ToArray();
 
 			random = playlist.Shuffle(Game.CosmeticRandom).ToArray();
 			IsMusicAvailable = playlist.Length > 0;
-			AllowMuteBackgroundMusic = info.AllowMuteBackgroundMusic;
+			AllowMuteBackgroundMusic = this.info.AllowMuteBackgroundMusic;
 
-			if (SongExists(info.BackgroundMusic))
+			if (SongExists(this.info.BackgroundMusic))
 			{
-				currentSong = currentBackgroundSong = world.Map.Rules.Music[info.BackgroundMusic];
+				currentSong = currentBackgroundSong = rules.Music[this.info.BackgroundMusic];
 				CurrentSongIsBackground = true;
 			}
 			else
@@ -94,9 +130,9 @@ namespace OpenRA.Mods.Common.Traits
 				currentSong = random.FirstOrDefault();
 			}
 
-			if (SongExists(info.StartingMusic))
+			if (SongExists(this.info.StartingMusic))
 			{
-				currentSong = world.Map.Rules.Music[info.StartingMusic];
+				currentSong = rules.Music[this.info.StartingMusic];
 				CurrentSongIsBackground = false;
 			}
 			EnsureCurrentSongMatchesMode();
@@ -107,21 +143,27 @@ namespace OpenRA.Mods.Common.Traits
 			// Reset any bogus pre-existing state
 			Game.Sound.DisableWorldSounds = info.DisableWorldSounds;
 
-			if (!world.IsLoadingGameSave)
+			if (world.Type == WorldType.Shellmap && Game.MenuLoading && menuPlaylist != null)
 			{
-				// If a track was already playing (e.g. selected in the menu or lobby)
-				// and it is valid for the current mode, keep it rather than jumping
-				// to a random pick from the constructor.
-				var alreadyPlaying = Game.Sound.CurrentMusic;
-				if (alreadyPlaying != null && !CurrentSongIsBackground)
-				{
-					var available = FilterSongsForPlaybackOrder();
-					if (available.Contains(alreadyPlaying))
-						currentSong = alreadyPlaying;
-				}
-
-				Play();
+				// The menu may already have played a lobby track. Keep Pause and Stop as
+				// well as the selected track when handing playback to the shellmap.
+				currentSong = menuPlaylist.currentSong;
+				CurrentSongIsBackground = menuPlaylist.CurrentSongIsBackground;
+				Game.Sound.SetMusicCompletion(PlayNextSong);
 			}
+			else if (!world.IsLoadingGameSave)
+				PlayPreservingCurrentSong();
+		}
+
+		void PlayPreservingCurrentSong()
+		{
+			// Keep a valid menu or lobby selection when the world becomes ready.
+			var alreadyPlaying = Game.Sound.CurrentMusic;
+			if (alreadyPlaying != null && IsMusicAvailable && !CurrentSongIsBackground &&
+				FilterSongsForPlaybackOrder().Any(song => SameSong(song, alreadyPlaying)))
+				currentSong = alreadyPlaying;
+
+			Play();
 		}
 
 		void INotifyGameLoaded.GameLoaded(World world)
@@ -132,8 +174,9 @@ namespace OpenRA.Mods.Common.Traits
 		bool SongExists(string song)
 		{
 			return !string.IsNullOrEmpty(song)
-				&& world.Map.Rules.Music.ContainsKey(song)
-				&& world.Map.Rules.Music[song].Exists;
+				&& rules != null
+				&& rules.Music.ContainsKey(song)
+				&& rules.Music[song].Exists;
 		}
 
 		static bool SongExists(MusicInfo song)
@@ -141,15 +184,25 @@ namespace OpenRA.Mods.Common.Traits
 			return song != null && song.Exists;
 		}
 
+		static bool SameSong(MusicInfo a, MusicInfo b)
+		{
+			return a == b || (a != null && b != null
+				&& string.Equals(a.Key, b.Key, StringComparison.OrdinalIgnoreCase)
+				&& string.Equals(a.Filename, b.Filename, StringComparison.Ordinal));
+		}
+
 		public MusicInfo CurrentSong()
 		{
+			if (released)
+				return null;
+
 			EnsureCurrentSongMatchesMode();
 			return currentSong;
 		}
 
 		public MusicInfo[] AvailablePlaylist()
 		{
-			return FilterSongs(playlist);
+			return released ? Array.Empty<MusicInfo>() : FilterSongs(playlist);
 		}
 
 		void IGameOver.GameOver(World world)
@@ -176,6 +229,9 @@ namespace OpenRA.Mods.Common.Traits
 
 		void Play()
 		{
+			if (released)
+				return;
+
 			EnsureCurrentSongMatchesMode();
 
 			if (currentSong == null || !SongExists(currentSong) || (CurrentSongIsBackground && IsBackgroundMusicMuted))
@@ -186,6 +242,9 @@ namespace OpenRA.Mods.Common.Traits
 
 		void PlayNextSong()
 		{
+			if (released)
+				return;
+
 			if (!CurrentSongIsBackground)
 				currentSong = GetNextSong();
 
@@ -194,7 +253,7 @@ namespace OpenRA.Mods.Common.Traits
 
 		public void Play(MusicInfo music)
 		{
-			if (music == null)
+			if (released || music == null)
 				return;
 
 			currentSong = music;
@@ -205,7 +264,7 @@ namespace OpenRA.Mods.Common.Traits
 
 		public void Play(MusicInfo music, Action onComplete)
 		{
-			if (music == null)
+			if (released || music == null)
 				return;
 
 			currentSong = music;
@@ -215,6 +274,9 @@ namespace OpenRA.Mods.Common.Traits
 
 		public void SetBackgroundMusic(MusicInfo music)
 		{
+			if (released)
+				return;
+
 			currentBackgroundSong = music;
 
 			if (CurrentSongIsBackground)
@@ -233,20 +295,24 @@ namespace OpenRA.Mods.Common.Traits
 
 		MusicInfo GetSong(bool reverse)
 		{
-			if (!IsMusicAvailable)
+			if (released || !IsMusicAvailable)
 				return null;
 
 			var songs = FilterSongsForPlaybackOrder();
 			if (songs.Length == 0)
 				return null;
 
-			if (currentSong == null || !songs.Contains(currentSong))
+			var currentIndex = Array.FindIndex(songs, song => SameSong(song, currentSong));
+			if (currentIndex < 0)
 				return reverse ? songs.LastOrDefault() : songs.FirstOrDefault();
 
-			var sequence = reverse ? songs.Reverse() : songs.AsEnumerable();
-			var next = sequence.SkipWhile(m => m != currentSong).Skip(1).FirstOrDefault();
-			if (next == null)
-				next = reverse ? songs.LastOrDefault() : songs.FirstOrDefault();
+			var nextIndex = reverse ? currentIndex - 1 : currentIndex + 1;
+			if (nextIndex < 0)
+				nextIndex = songs.Length - 1;
+			else if (nextIndex >= songs.Length)
+				nextIndex = 0;
+
+			var next = songs[nextIndex];
 
 			return SongExists(next) ? next : null;
 		}
@@ -254,7 +320,7 @@ namespace OpenRA.Mods.Common.Traits
 
 		public void RefreshForPlaybackModeChange(bool resumePlayback)
 		{
-			if (!IsMusicAvailable || CurrentSongIsBackground)
+			if (released || !IsMusicAvailable || CurrentSongIsBackground)
 				return;
 
 			var ordered = FilterSongsForPlaybackOrder();
@@ -265,7 +331,7 @@ namespace OpenRA.Mods.Common.Traits
 				return;
 			}
 
-			if (currentSong == null || !ordered.Contains(currentSong))
+			if (currentSong == null || !ordered.Any(song => SameSong(song, currentSong)))
 			{
 				currentSong = ordered.First();
 				CurrentSongIsBackground = false;
@@ -287,7 +353,7 @@ namespace OpenRA.Mods.Common.Traits
 				return;
 			}
 
-			if (currentSong == null || !ordered.Contains(currentSong))
+			if (currentSong == null || !ordered.Any(song => SameSong(song, currentSong)))
 			{
 				currentSong = ordered.First();
 				CurrentSongIsBackground = false;
@@ -341,13 +407,15 @@ namespace OpenRA.Mods.Common.Traits
 		// skipping any that aren't installed or are marked Hidden.
 		MusicInfo[] FilterPlaylistSongs()
 		{
+			if (rules == null)
+				return Array.Empty<MusicInfo>();
+
 			var tracks = Game.Settings.Sound.UserPlaylistTracks ?? Array.Empty<string>();
 
 			// No playlist defined — fall back to full library respecting shuffle
 			if (tracks.Length == 0)
 				return Game.Settings.Sound.Shuffle ? random : playlist;
 
-			var rules = world.Map.Rules;
 			var result = tracks
 				.Where(t => rules.Music.TryGetValue(t, out var info) && info.Exists && !info.Hidden)
 				.Select(t => rules.Music[t])
@@ -447,6 +515,9 @@ namespace OpenRA.Mods.Common.Traits
 
 		public void Stop()
 		{
+			if (released)
+				return;
+
 			currentSong = null;
 			Game.Sound.StopMusic();
 
@@ -466,6 +537,15 @@ namespace OpenRA.Mods.Common.Traits
 				Game.Sound.StopMusic();
 
 			Game.Sound.DisableWorldSounds = false;
+		}
+
+		void Release()
+		{
+			released = true;
+			rules = null;
+			random = playlist = Array.Empty<MusicInfo>();
+			currentSong = currentBackgroundSong = null;
+			CurrentSongIsBackground = false;
 		}
 	}
 }

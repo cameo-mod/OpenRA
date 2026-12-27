@@ -19,6 +19,8 @@ using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using OpenRA.Primitives;
 using OpenRA.Support;
 
@@ -131,6 +133,11 @@ namespace OpenRA
 			.Single(m =>
 				m.Name == nameof(ImmutableArray.ToImmutableArray) &&
 				m.GetParameters()?.First().ParameterType.GetGenericTypeDefinition() == typeof(IEnumerable<>));
+
+		// Reuse closed reflection handles across fields without retaining discarded mod types.
+		// Values and their parsing order still come from the current ruleset.
+		static readonly ConditionalWeakTable<Type, MethodInfo> ArrayConverters = new();
+		static readonly ConditionalWeakTable<Type, ConstructorInfo> BitSetConstructors = new();
 
 		static readonly MethodInfo ToFrozenSet =
 			typeof(FrozenSet)
@@ -657,13 +664,30 @@ namespace OpenRA
 			return dict;
 		}
 
+		// GetValue already trimmed the input. Split owns its result and strings are immutable.
+		// Retain the pooled YAML string for a single entry instead of copying it from a span.
+		static string[] SplitStrings(YamlValue value)
+		{
+			if (value.Span.IsEmpty)
+				return [];
+
+			return value.Span.Contains(Comma)
+				? value.ToString().Split(Comma, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+				: [value.ToString()];
+		}
+
 		static object ParseImmutableArray(string fieldName, Type fieldType, YamlValue value)
 		{
+			if (fieldType == typeof(ImmutableArray<string>))
+			{
+				var strings = SplitStrings(value);
+				return strings.Length == 0 ? ImmutableArray<string>.Empty : ImmutableCollectionsMarshal.AsImmutableArray(strings);
+			}
+
 			var typeArgs = fieldType.GenericTypeArguments;
 
 			if (value.Span.IsEmpty)
-				return typeof(ImmutableArray<>).MakeGenericType(typeArgs)
-					.GetField(nameof(ImmutableArray<object>.Empty))
+				return fieldType.GetField(nameof(ImmutableArray<object>.Empty))
 					.GetValue(null);
 
 			object array;
@@ -678,7 +702,7 @@ namespace OpenRA
 			else
 				array = ParseArray(fieldName, typeArgs[0].MakeArrayType(), value);
 
-			var toImmutableArray = ToImmutableArray.MakeGenericMethod(typeArgs);
+			var toImmutableArray = ArrayConverters.GetValue(fieldType, static t => ToImmutableArray.MakeGenericMethod(t.GenericTypeArguments));
 
 			return toImmutableArray.Invoke(null, [array]);
 		}
@@ -719,26 +743,8 @@ namespace OpenRA
 
 		static object ParseBitSet(string fieldName, Type fieldType, YamlValue value)
 		{
-			if (!value.Span.IsEmpty)
-			{
-				var values = new List<string>();
-				var parts = value.Span.Split(Comma);
-				foreach (var part in parts)
-				{
-					var p = part.Trim(); // StringSplitOptions.TrimEntries
-					if (p.IsEmpty) continue; // StringSplitOptions.RemoveEmptyEntries
-
-					values.Add(p.ToString());
-				}
-
-				var ctor = fieldType.GetConstructor([typeof(string[])]);
-				return ctor.Invoke([values.ToArray()]);
-			}
-			else
-			{
-				var ctor = fieldType.GetConstructor([typeof(string[])]);
-				return ctor.Invoke([Array.Empty<string>()]);
-			}
+			var ctor = BitSetConstructors.GetValue(fieldType, static t => t.GetConstructor([typeof(string[])]));
+			return ctor.Invoke([SplitStrings(value)]);
 		}
 
 		static object ParseNullable(string fieldName, Type fieldType, YamlValue value)

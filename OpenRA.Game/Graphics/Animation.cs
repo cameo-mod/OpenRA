@@ -67,7 +67,12 @@ namespace OpenRA.Graphics
 			return shadow == null ? [image] : [shadow, image];
 		}
 
-		internal (IRenderable Shadow, IRenderable Image) RenderPair(WPos pos, in WVec offset, int zOffset, PaletteReference palette)
+		public (SpriteRenderable Shadow, SpriteRenderable Image) RenderPair(WPos pos, PaletteReference palette)
+		{
+			return RenderPair(pos, WVec.Zero, 0, palette);
+		}
+
+		internal (SpriteRenderable Shadow, SpriteRenderable Image) RenderPair(WPos pos, in WVec offset, int zOffset, PaletteReference palette)
 		{
 			var tintModifiers = CurrentSequence.IgnoreWorldTint ? TintModifiers.IgnoreWorldTint : TintModifiers.None;
 			var alpha = CurrentSequence.GetAlpha(CurrentFrame);

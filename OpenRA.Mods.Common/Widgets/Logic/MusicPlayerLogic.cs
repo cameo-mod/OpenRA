@@ -43,8 +43,9 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 		// ── Core ───────────────────────────────────────────────────────────
 		readonly Widget panel;
 		readonly ModData modData;
-		readonly World world;
-		readonly MusicPlaylist musicPlaylist;
+		readonly Ruleset rules;
+		MusicPlaylist CurrentPlaylist =>
+			Game.MenuWorld?.WorldActor.TraitOrDefault<MusicPlaylist>() ?? MusicPlaylist.MenuPlaylist;
 		MusicInfo currentSong = null;
 		bool noSongsForMode;
 
@@ -131,12 +132,16 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 		public MusicPlayerLogic(Widget widget, World world, ModData modData, Action onExit)
 		{
 			panel = widget;
-			this.world = world;
 			this.modData = modData;
-			musicPlaylist = world.WorldActor.Trait<MusicPlaylist>();
+			rules = world?.Map?.Rules ?? modData.DefaultRules;
+			if (world?.WorldActor.TraitOrDefault<MusicPlaylist>() == null &&
+				Game.MenuWorld?.WorldActor.TraitOrDefault<MusicPlaylist>() == null)
+			{
+				MusicPlaylist.StartMenuPlaylist(rules);
+			}
 
 			// ── Dual-panel + preset init ──────────────────────────────────
-			allInstalledTracks = world.Map.Rules.InstalledMusic
+			allInstalledTracks = rules.InstalledMusic
 				.Where(m => !m.Value.Hidden)
 				.Select(m => m.Value)
 				.OrderBy(m => m.Title)
@@ -266,13 +271,13 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 			ConfigureDualPanel();
 
 			// ── Playback controls ─────────────────────────────────────────
-			bool NoMusic() => !musicPlaylist.IsMusicAvailable ||
-				musicPlaylist.CurrentSongIsBackground || currentSong == null;
+			bool NoMusic() => !CurrentPlaylist.IsMusicAvailable ||
+				CurrentPlaylist.CurrentSongIsBackground || currentSong == null;
 
 			if (noMusicContainer != null)
-				noMusicContainer.IsVisible = () => !musicPlaylist.IsMusicAvailable;
+				noMusicContainer.IsVisible = () => !CurrentPlaylist.IsMusicAvailable;
 
-			if (musicPlaylist.IsMusicAvailable && muteLabelWidget != null)
+			if (CurrentPlaylist.IsMusicAvailable && muteLabelWidget != null)
 				muteLabelWidget.GetText = () =>
 					Game.Settings.Sound.Mute ? FluentProvider.GetMessage(SoundMuted) : "";
 
@@ -287,29 +292,29 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 			pauseButton.IsVisible = () => Game.Sound.MusicPlaying;
 
 			var stopButton = panel.Get<ButtonWidget>("BUTTON_STOP");
-			stopButton.OnClick = musicPlaylist.Stop;
+			stopButton.OnClick = () => CurrentPlaylist.Stop();
 			stopButton.IsDisabled = NoMusic;
 
 			var nextButton = panel.Get<ButtonWidget>("BUTTON_NEXT");
-			nextButton.OnClick = () => { currentSong = musicPlaylist.GetNextSong(); Play(); };
+			nextButton.OnClick = () => { currentSong = CurrentPlaylist.GetNextSong(); Play(); };
 			nextButton.IsDisabled = NoMusic;
 
 			var prevButton = panel.Get<ButtonWidget>("BUTTON_PREV");
-			prevButton.OnClick = () => { currentSong = musicPlaylist.GetPrevSong(); Play(); };
+			prevButton.OnClick = () => { currentSong = CurrentPlaylist.GetPrevSong(); Play(); };
 			prevButton.IsDisabled = NoMusic;
 
 			shuffleWidget.IsChecked = () => Game.Settings.Sound.Shuffle;
 			shuffleWidget.OnClick = () => Game.Settings.Sound.Shuffle ^= true;
-			shuffleWidget.IsDisabled = () => musicPlaylist.CurrentSongIsBackground;
+			shuffleWidget.IsDisabled = () => CurrentPlaylist.CurrentSongIsBackground;
 
 			repeatWidget.IsChecked = () => Game.Settings.Sound.Repeat;
 			repeatWidget.OnClick = () => Game.Sound.SetMusicLooped(!Game.Settings.Sound.Repeat);
-			repeatWidget.IsDisabled = () => musicPlaylist.CurrentSongIsBackground;
+			repeatWidget.IsDisabled = () => CurrentPlaylist.CurrentSongIsBackground;
 
 			if (timeLabelWidget != null)
 				timeLabelWidget.GetText = () =>
 				{
-					if (currentSong == null || musicPlaylist.CurrentSongIsBackground) return "";
+					if (currentSong == null || CurrentPlaylist.CurrentSongIsBackground) return "";
 					var seek = Game.Sound.MusicSeekPosition;
 					return $"{(int)seek / 60:D2}:{(int)seek % 60:D2} / " +
 					       $"{currentSong.Length / 60:D2}:{currentSong.Length % 60:D2}";
@@ -328,12 +333,12 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 			if (songWatcher != null)
 				songWatcher.OnTick = () =>
 				{
-					if (musicPlaylist.CurrentSongIsBackground && currentSong != null)
+					if (CurrentPlaylist.CurrentSongIsBackground && currentSong != null)
 						currentSong = null;
 
 					if (Game.Sound.CurrentMusic == null ||
-						currentSong == Game.Sound.CurrentMusic ||
-						musicPlaylist.CurrentSongIsBackground)
+						SameSong(currentSong, Game.Sound.CurrentMusic) ||
+						CurrentPlaylist.CurrentSongIsBackground)
 						return;
 
 					currentSong = Game.Sound.CurrentMusic;
@@ -356,11 +361,11 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 		// ── Single-panel ───────────────────────────────────────────────────
 		public void BuildMusicTable()
 		{
-			if (!musicPlaylist.IsMusicAvailable) return;
+			if (!CurrentPlaylist.IsMusicAvailable) return;
 
-			var music = musicPlaylist.AvailablePlaylist();
-			noSongsForMode = musicPlaylist.IsMusicAvailable && music.Length == 0;
-			currentSong = musicPlaylist.CurrentSong();
+			var music = CurrentPlaylist.AvailablePlaylist();
+			noSongsForMode = CurrentPlaylist.IsMusicAvailable && music.Length == 0;
+			currentSong = CurrentPlaylist.CurrentSong();
 			musicList.RemoveChildren();
 
 			foreach (var song in music)
@@ -368,7 +373,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 				var s = song;
 				var item = ScrollItemWidget.Setup(
 					s.Filename, itemTemplate,
-					() => currentSong == s,
+					() => SameSong(currentSong, s),
 					() => { currentSong = s; Play(); },
 					() => { });
 
@@ -377,7 +382,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 				musicList.AddChild(item);
 			}
 
-			if (currentSong != null && !musicPlaylist.CurrentSongIsBackground)
+			if (currentSong != null && !CurrentPlaylist.CurrentSongIsBackground)
 				musicList.ScrollToItem(currentSong.Filename);
 		}
 
@@ -450,7 +455,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 				var t = track;
 				var item = ScrollItemWidget.Setup(
 					"pl_" + t.Key, playlistTrackTemplate,
-					() => currentSong == t || selectedPlaylistTrack == t,
+					() => SameSong(currentSong, t) || selectedPlaylistTrack == t,
 					() => selectedPlaylistTrack = t,
 					() => { selectedPlaylistTrack = t; currentSong = t; PlayDirect(); });
 
@@ -473,7 +478,6 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 		MusicInfo[] GetCurrentPlaylistTracks()
 		{
-			var rules = world.Map.Rules;
 			return userPlaylistKeys
 				.Where(k => rules.Music.TryGetValue(k, out var info) && info.Exists && !info.Hidden)
 				.Select(k => rules.Music[k])
@@ -485,8 +489,8 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 			Game.Settings.Sound.UserPlaylistTracks = userPlaylistKeys.ToArray();
 
 			if (Game.Settings.Sound.MusicMode == MusicPlaybackMode.Playlist)
-				musicPlaylist.RefreshForPlaybackModeChange(
-					Game.Sound.MusicPlaying && !musicPlaylist.CurrentSongIsBackground);
+				CurrentPlaylist.RefreshForPlaybackModeChange(
+					Game.Sound.MusicPlaying && !CurrentPlaylist.CurrentSongIsBackground);
 		}
 
 		static string FormatDualHeader(string prefix, IReadOnlyCollection<MusicInfo> tracks)
@@ -544,8 +548,8 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 				{
 					if (selectedPlaylistTrack == null) return;
 
-					if (currentSong == selectedPlaylistTrack)
-						musicPlaylist.Stop();
+					if (SameSong(currentSong, selectedPlaylistTrack))
+						CurrentPlaylist.Stop();
 
 					var removedKey = selectedPlaylistTrack.Key;
 					var plTracks = GetCurrentPlaylistTracks().ToList();
@@ -567,7 +571,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 				removeAll.OnClick = () =>
 				{
 					if (Game.Settings.Sound.MusicMode == MusicPlaybackMode.Playlist)
-						musicPlaylist.Stop();
+						CurrentPlaylist.Stop();
 
 					userPlaylistKeys.Clear();
 					selectedPlaylistTrack = null;
@@ -623,10 +627,9 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 		{
 			PlaylistDefinition def = null;
 			if (isUserPreset) userPresets.TryGetValue(key, out def);
-			else world.Map.Rules.Playlists.TryGetValue(key, out def);
+			else rules.Playlists.TryGetValue(key, out def);
 			if (def == null) return;
 
-			var rules = world.Map.Rules;
 			userPlaylistKeys.Clear();
 			userPlaylistKeys.AddRange(def.Tracks
 				.Where(t => rules.Music.TryGetValue(t, out var info) && info.Exists && !info.Hidden));
@@ -645,7 +648,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 					if (currentPresetKey != null)
 					{
 						if (userPresets.TryGetValue(currentPresetKey, out var def)) return def.DisplayName;
-						if (world.Map.Rules.Playlists.TryGetValue(currentPresetKey, out def)) return def.DisplayName;
+						if (rules.Playlists.TryGetValue(currentPresetKey, out def)) return def.DisplayName;
 					}
 					return FluentProvider.GetMessage(LoadPresetDefault);
 				};
@@ -653,7 +656,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 				loadDropdown.OnMouseDown = _ =>
 				{
 					var items = new List<(string Key, string Label, bool IsUser)>();
-					foreach (var kvp in world.Map.Rules.Playlists)
+					foreach (var kvp in rules.Playlists)
 						items.Add((kvp.Key, kvp.Value.DisplayName, false));
 					foreach (var kvp in userPresets)
 						items.Add((kvp.Key, "• " + kvp.Value.DisplayName, true));
@@ -692,7 +695,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 									StringComparison.OrdinalIgnoreCase));
 
 							// Also check mod presets
-							var modConflict = world.Map.Rules.Playlists
+							var modConflict = rules.Playlists
 								.Any(kv => string.Equals(
 									kv.Value.DisplayName, name,
 									StringComparison.OrdinalIgnoreCase));
@@ -718,8 +721,8 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 							else if (modConflict)
 							{
 								// Mod preset with same name — disallow, save as a new distinct name
-								var allKeys = world.Map.Rules.Playlists.Keys.Concat(userPresets.Keys);
-								var allNames = world.Map.Rules.Playlists.Values
+								var allKeys = rules.Playlists.Keys.Concat(userPresets.Keys);
+								var allNames = rules.Playlists.Values
 									.Select(d => d.DisplayName)
 									.Concat(userPresets.Values.Select(d => d.DisplayName));
 								var key = MakePresetKey(name, allKeys);
@@ -730,7 +733,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 							else
 							{
 								// No conflict — save normally
-								var allKeys = world.Map.Rules.Playlists.Keys.Concat(userPresets.Keys);
+								var allKeys = rules.Playlists.Keys.Concat(userPresets.Keys);
 								var key = MakePresetKey(name, allKeys);
 								userPresets[key] = new PlaylistDefinition(name, userPlaylistKeys.ToArray());
 								currentPresetKey = key;
@@ -785,7 +788,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 					Game.Settings.Sound.MusicMode = MusicPlaybackMode.Playlist;
 					Ui.OpenWindow("MUSIC_PANEL", new WidgetArgs
 					{
-						{ "world", world },
+						{ "world", Game.MenuWorld },
 						{ "onExit", (Action)(() => { }) }
 					});
 					return;
@@ -793,7 +796,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 				if (Game.Settings.Sound.MusicMode == mode) return;
 
-				var resume = Game.Sound.MusicPlaying && !musicPlaylist.CurrentSongIsBackground;
+				var resume = Game.Sound.MusicPlaying && !CurrentPlaylist.CurrentSongIsBackground;
 				var wasPlaylist = Game.Settings.Sound.MusicMode == MusicPlaybackMode.Playlist;
 				Game.Settings.Sound.MusicMode = mode;
 				UpdatePlaylistLayout(forceRefresh: false);
@@ -1039,13 +1042,13 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 			else
 				musicList.ScrollToItem(currentSong.Filename);
 
-			musicPlaylist.Play(currentSong);
+			CurrentPlaylist.Play(currentSong);
 		}
 
 		void PlayDirect()
 		{
 			if (currentSong == null) return;
-			musicPlaylist.Play(currentSong);
+			CurrentPlaylist.Play(currentSong);
 		}
 
 		void ToggleCustomCategory(string category)
@@ -1059,7 +1062,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 			Game.Settings.Sound.CustomMusicCategories = selection.ToArray();
 			RefreshPlaylistAfterFilterChange(
-				Game.Sound.MusicPlaying && !musicPlaylist.CurrentSongIsBackground);
+				Game.Sound.MusicPlaying && !CurrentPlaylist.CurrentSongIsBackground);
 		}
 
 		static bool IsCustomCategoryEnabled(string category)
@@ -1075,7 +1078,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 		void RefreshPlaylistAfterFilterChange(bool resume)
 		{
-			musicPlaylist.RefreshForPlaybackModeChange(resume);
+			CurrentPlaylist.RefreshForPlaybackModeChange(resume);
 			BuildMusicTable();
 			if (Game.Settings.Sound.MusicMode == MusicPlaybackMode.Playlist)
 				BuildPlaylistTrackList();
@@ -1084,5 +1087,12 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 		static string SongLengthLabel(MusicInfo song)
 			=> $"{song.Length / 60:D1}:{song.Length % 60:D2}";
+
+		static bool SameSong(MusicInfo a, MusicInfo b)
+		{
+			return a == b || (a != null && b != null
+				&& string.Equals(a.Key, b.Key, StringComparison.OrdinalIgnoreCase)
+				&& string.Equals(a.Filename, b.Filename, StringComparison.Ordinal));
+		}
 	}
 }

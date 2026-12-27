@@ -36,7 +36,7 @@ namespace OpenRA.Mods.Common.Widgets
 		[ObjectCreator.UseCtor]
 		public ColorMixerWidget(ModData modData)
 		{
-			modRules = modData.DefaultRules;
+			modRules = modData.WidgetRules;
 		}
 
 		public ColorMixerWidget(ColorMixerWidget other)

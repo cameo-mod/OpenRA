@@ -57,7 +57,22 @@ namespace OpenRA.Mods.Common.Traits.Radar
 				return;
 			}
 
-			foreach (var cell in self.OccupiesSpace.OccupiedCells())
+			var space = self.OccupiesSpace;
+			if (space.GetType() == typeof(Mobile))
+			{
+				// Match Mobile.OccupiedCells without allocating an array for every radar update.
+				// Subclasses can provide their own IOccupySpace implementation.
+				var mobile = (Mobile)space;
+				var from = mobile.FromCell;
+				var to = mobile.ToCell;
+				if (from != to && !mobile.Info.LocomotorInfo.SharesCell)
+					destinationBuffer.Add((from, color));
+
+				destinationBuffer.Add((to, color));
+				return;
+			}
+
+			foreach (var cell in space.OccupiedCells())
 				destinationBuffer.Add((cell.Cell, color));
 		}
 	}

@@ -101,7 +101,9 @@ namespace OpenRA.Mods.Common.Traits
 					{
 						// For sprites: yield original + tinted overlay copy
 						yield return a;
-						yield return ma.WithTint(tint, ma.TintModifiers | TintModifiers.ReplaceColor).WithAlpha(alpha);
+						yield return ma.GetType() == typeof(SpriteRenderable)
+							? ((SpriteRenderable)ma).WithReplacedColor(tint, alpha)
+							: ma.WithTint(tint, ma.TintModifiers | TintModifiers.ReplaceColor).WithAlpha(alpha);
 					}
 				}
 				else

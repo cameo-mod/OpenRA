@@ -419,6 +419,20 @@ namespace OpenRA
 
 		public bool PauseShellmap = false;
 
+		[Desc("Opt in to a live shellmap in mods supporting a standalone menu.")]
+		public bool ShowShellmap = false;
+
+		[Desc("Load only the menu sprite files until a game fills the cross-map cache. Disable to preload all sprites.")]
+		public bool LoadShellmapSpritesOnDemand = true;
+
+		[Desc("Show local developer launch tools under Singleplayer.")]
+		public bool ShowDeveloperLaunchMenu = false;
+
+		public bool OfferCrashRecovery = true;
+
+		[Desc("Maximum persistent startup cache size in MiB. Set to zero to disable and clear the cache.")]
+		public int StartupCacheMiB = 512;
+
 		[Desc("Allow mods to enable the Discord service that can interact with a local Discord client.")]
 		public bool EnableDiscordService = true;
 

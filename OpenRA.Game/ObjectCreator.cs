@@ -24,14 +24,15 @@ namespace OpenRA
 		// This tracks the assemblies that have been loaded since game start so that we don't load multiple copies
 		static readonly Dictionary<string, Assembly> ResolvedAssemblies = [];
 
-		readonly Cache<string, Type> typeCache;
-		readonly Cache<Type, ConstructorInfo> ctorCache;
+		// Startup widgets and background rules may need their first instance of a type concurrently.
+		readonly ConcurrentCache<string, Type> typeCache;
+		readonly ConcurrentCache<Type, ConstructorInfo> ctorCache;
 		readonly (Assembly Assembly, string Namespace)[] assemblies;
 
 		public ObjectCreator(Manifest manifest, InstalledMods mods)
 		{
-			typeCache = new Cache<string, Type>(FindType);
-			ctorCache = new Cache<Type, ConstructorInfo>(GetCtor);
+			typeCache = new ConcurrentCache<string, Type>(FindType);
+			ctorCache = new ConcurrentCache<Type, ConstructorInfo>(GetCtor);
 
 			// Allow mods to load types from the core Game assembly, and any additional assemblies they specify.
 			// Assemblies must exist in the game binary directory next to the main game executable.

@@ -135,6 +135,19 @@ namespace OpenRA.Graphics
 				true, rotation, materialization);
 		}
 
+		// Combine the shadow modifiers without allocating four intermediate sprites.
+		public SpriteRenderable AsShadow(in WVec offset, int zOffset, in Vector3 color, float alpha)
+		{
+			return new SpriteRenderable(sprite, pos + offset, Offset, zOffset, Palette, scale, alpha, color,
+				TintModifiers | TintModifiers.ReplaceColor, true, rotation, materialization);
+		}
+
+		public SpriteRenderable WithReplacedColor(in Vector3 color, float alpha)
+		{
+			return new SpriteRenderable(sprite, pos, Offset, ZOffset, Palette, scale, alpha, color,
+				TintModifiers | TintModifiers.ReplaceColor, IsDecoration, rotation, materialization);
+		}
+
 		public IModifyableRenderable WithAlpha(float newAlpha)
 		{
 			return new SpriteRenderable(sprite, pos, Offset, ZOffset, Palette, scale, newAlpha, Tint, TintModifiers,

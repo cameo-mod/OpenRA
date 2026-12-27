@@ -20,7 +20,6 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 {
 	public class AudioSettingsLogic : ChromeLogic
 	{
-		readonly WorldRenderer worldRenderer;
 		readonly SoundSettings soundSettings;
 		static SoundSettings originalSoundSettings;
 
@@ -33,7 +32,6 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 		[ObjectCreator.UseCtor]
 		public AudioSettingsLogic(ModData modData, SettingsLogic settingsLogic, string panelID, string label, WorldRenderer worldRenderer)
 		{
-			this.worldRenderer = worldRenderer;
 			soundSettings = modData.GetSettings<SoundSettings>();
 			originalSoundSettings ??= soundSettings.Clone();
 
@@ -42,7 +40,6 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 		Func<bool> InitPanel(Widget panel)
 		{
-			var musicPlaylist = worldRenderer.World.WorldActor.Trait<MusicPlaylist>();
 			var scrollPanel = panel.Get<ScrollPanelWidget>("SETTINGS_SCROLLPANEL");
 
 			SettingsUtils.BindCheckboxPref(panel, "CASH_TICKS", soundSettings, "CashTicks");
@@ -94,7 +91,9 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 			{
 				muteBackgroundMusicCheckboxOnClick();
 
-				if (!musicPlaylist.AllowMuteBackgroundMusic)
+				// Opening Settings must not force the gameplay rules or start a second playlist.
+				var musicPlaylist = Game.MenuWorld?.WorldActor.TraitOrDefault<MusicPlaylist>() ?? MusicPlaylist.MenuPlaylist;
+				if (musicPlaylist == null || !musicPlaylist.AllowMuteBackgroundMusic)
 					return;
 
 				if (musicPlaylist.CurrentSongIsBackground)

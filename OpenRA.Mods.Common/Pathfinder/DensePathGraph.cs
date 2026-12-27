@@ -106,6 +106,11 @@ namespace OpenRA.Mods.Common.Pathfinder
 
 		public List<GraphConnection> GetConnections(CPos position, Func<CPos, bool> targetPredicate)
 		{
+			return GetConnections(position, targetPredicate, null);
+		}
+
+		internal List<GraphConnection> GetConnections(CPos position, Func<CPos, bool> targetPredicate, List<GraphConnection> validNeighbors)
+		{
 			var layer = position.Layer;
 			var info = this[position];
 			var previousNode = info.PreviousNode;
@@ -120,7 +125,11 @@ namespace OpenRA.Mods.Common.Pathfinder
 				? DirectedNeighborsConservative
 				: DirectedNeighbors)[index];
 
-			var validNeighbors = new List<GraphConnection>(directions.Length + (layer == 0 ? customMovementLayersEnabledForLocomotor : 1));
+			if (validNeighbors == null)
+				validNeighbors = new List<GraphConnection>(directions.Length + (layer == 0 ? customMovementLayersEnabledForLocomotor : 1));
+			else
+				validNeighbors.Clear();
+
 			for (var i = 0; i < directions.Length; i++)
 			{
 #if CAMEO_DEV_LOGGING

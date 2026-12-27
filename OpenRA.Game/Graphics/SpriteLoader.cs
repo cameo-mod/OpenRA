@@ -54,6 +54,9 @@ namespace OpenRA.Graphics
 	public interface ISpriteLoader
 	{
 		bool TryParseSprite(Stream s, string filename, out ISpriteFrame[] frames, out TypeDictionary metadata);
+
+		bool TryParseSprite(Stream s, string filename, StartupCache cache, out ISpriteFrame[] frames, out TypeDictionary metadata) =>
+			TryParseSprite(s, filename, out frames, out metadata);
 	}
 
 	public interface ISpriteFrame

@@ -13,6 +13,7 @@ using System;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using OpenRA.Graphics;
 using OpenRA.Mods.Common.Pathfinder;
 using OpenRA.Primitives;
@@ -144,6 +145,8 @@ namespace OpenRA.Mods.Common.Traits
 		readonly HashSet<CPos> dirtyCells = [];
 		readonly bool sharesCell;
 
+		Size dirtySize;
+		ulong[][] dirtyLayers;
 		CellLayer<short>[] cellsCost;
 		CellLayer<CellCache>[] blockingCache;
 
@@ -311,18 +314,30 @@ namespace OpenRA.Mods.Common.Traits
 
 			if (check > BlockedByActor.None)
 			{
-				bool CheckTransient(Actor otherActor) => IsBlockedBy(self, otherActor, ignoreActor, cell, check, GetCache(cell).CellFlag);
+				if (!ActorMap.IsKnownClear(world.ActorMap, cell))
+					return GetAvailableSubCellWithBlockers(self, cell, check, preferredSubCell, ignoreActor);
 
 				if (!sharesCell)
-					return world.ActorMap.AnyActorsAt(cell, SubCell.FullCell, CheckTransient) ? SubCell.Invalid : SubCell.FullCell;
+					return SubCell.FullCell;
 
-				return world.ActorMap.FreeSubCell(cell, preferredSubCell, CheckTransient);
+				return preferredSubCell == SubCell.Any ? world.Map.Grid.DefaultSubCell : preferredSubCell;
 			}
 
 			if (!sharesCell)
 				return world.ActorMap.AnyActorsAt(cell, SubCell.FullCell) ? SubCell.Invalid : SubCell.FullCell;
 
 			return world.ActorMap.FreeSubCell(cell, preferredSubCell);
+		}
+
+		// Keep the captured predicate off the common path.
+		SubCell GetAvailableSubCellWithBlockers(Actor self, CPos cell, BlockedByActor check, SubCell preferredSubCell, Actor ignoreActor)
+		{
+			bool CheckTransient(Actor otherActor) => IsBlockedBy(self, otherActor, ignoreActor, cell, check, GetCache(cell).CellFlag);
+
+			if (!sharesCell)
+				return world.ActorMap.AnyActorsAt(cell, SubCell.FullCell, CheckTransient) ? SubCell.Invalid : SubCell.FullCell;
+
+			return world.ActorMap.FreeSubCell(cell, preferredSubCell, CheckTransient);
 		}
 
 		/// <remarks>This logic is replicated in <see cref="HierarchicalPathFinder.ActorIsBlocking"/> and
@@ -379,6 +394,15 @@ namespace OpenRA.Mods.Common.Traits
 		{
 			var map = w.Map;
 			actorMap = w.ActorMap;
+
+			// NotBefore<> ensures all custom movement layers have been initialized.
+			var customMovementLayers = world.GetCustomMovementLayers();
+			if (map.Grid.Type == MapGridType.Rectangular)
+			{
+				dirtySize = map.MapSize;
+				dirtyLayers = new ulong[customMovementLayers.Length][];
+			}
+
 			map.CustomTerrain.CellEntryChanged += UpdateCellCost;
 			map.Tiles.CellEntryChanged += UpdateCellCost;
 			actorMap.CellUpdated += CellUpdated;
@@ -392,8 +416,6 @@ namespace OpenRA.Mods.Common.Traits
 				UpdateCellBlocking(cell);
 			}
 
-			// NotBefore<> ensures all custom movement layers have been initialized.
-			var customMovementLayers = world.GetCustomMovementLayers();
 			Array.Resize(ref cellsCost, customMovementLayers.Length);
 			Array.Resize(ref blockingCache, customMovementLayers.Length);
 			foreach (var cml in customMovementLayers)
@@ -403,7 +425,6 @@ namespace OpenRA.Mods.Common.Traits
 
 				var cellLayer = new CellLayer<short>(map);
 				cellsCost[cml.Index] = cellLayer;
-				blockingCache[cml.Index] = new CellLayer<CellCache>(map);
 
 				foreach (var cell in map.AllCells)
 				{
@@ -419,19 +440,70 @@ namespace OpenRA.Mods.Common.Traits
 			}
 		}
 
+		// Terrain costs are required for all layers. Reserve blocking grids when the
+		// pathfinder visits an enabled layer, or on demand for direct queries.
+		internal void PrepareBlockingCache(byte layer)
+		{
+			if (blockingCache[layer] != null)
+				return;
+
+			var costs = cellsCost[layer];
+			blockingCache[layer] = new CellLayer<CellCache>(costs.GridType, costs.Size);
+		}
+
 		CellCache GetCache(CPos cell)
 		{
-			if (dirtyCells.Remove(cell))
-				UpdateCellBlocking(cell);
+			ref var cache = ref blockingCache[cell.Layer];
+			if (cache == null)
+				PrepareBlockingCache(cell.Layer);
 
-			var cache = blockingCache[cell.Layer];
+			if (TakeDirtyCell(cell))
+				UpdateCellBlocking(cell);
 
 			return cache[cell];
 		}
 
+		// Physical grid bounds matter even when the map's playable bounds are larger.
+		// Preserve exact keys for isometric projections and out-of-grid positions.
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		bool TracksCell(CPos cell) =>
+			dirtyLayers != null && cell.Layer < dirtyLayers.Length &&
+			(uint)cell.X < (uint)dirtySize.Width && (uint)cell.Y < (uint)dirtySize.Height;
+
+		// Clear the marker before refreshing. A callback can invalidate the cell again.
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		bool TakeDirtyCell(CPos cell)
+		{
+			if (!TracksCell(cell))
+				return dirtyCells.Remove(cell);
+
+			var layer = dirtyLayers[cell.Layer];
+			if (layer == null)
+				return false;
+
+			var index = cell.Y * dirtySize.Width + cell.X;
+			ref var word = ref layer[index >> 6];
+			var mask = 1UL << (index & 63);
+			if ((word & mask) == 0)
+				return false;
+
+			word &= ~mask;
+			return true;
+		}
+
 		void CellUpdated(CPos cell)
 		{
-			dirtyCells.Add(cell);
+			if (!TracksCell(cell))
+			{
+				dirtyCells.Add(cell);
+				return;
+			}
+
+			// Every locomotor sees changes to every cell, even on layers it never visits.
+			// Allocate one bit per position only when this layer sees its first change.
+			var index = cell.Y * dirtySize.Width + cell.X;
+			var layer = dirtyLayers[cell.Layer] ??= new ulong[(dirtySize.Width * dirtySize.Height + 63) / 64];
+			layer[index >> 6] |= 1UL << (index & 63);
 		}
 
 		void UpdateCellCost(CPos cell)
@@ -475,7 +547,7 @@ namespace OpenRA.Mods.Common.Traits
 					return;
 				}
 
-				foreach (var actor in actorMap.GetActorsAt(cell))
+				foreach (var actor in new ActorMap.CellActors(actorMap, cell))
 				{
 					var actorImmovablePlayers = world.AllPlayersMask;
 					var actorCrushablePlayers = world.NoPlayersMask;

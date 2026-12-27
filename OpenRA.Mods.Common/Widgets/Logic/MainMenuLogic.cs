@@ -39,7 +39,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 		[FluentReference("author", "datetime")]
 		const string AuthorDateTime = "label-author-datetime";
 
-		protected enum MenuType { Main, Singleplayer, Extras, MapEditor, StartupPrompts, None }
+		protected enum MenuType { Main, Singleplayer, Extras, MapEditor, LocalLaunches, StartupPrompts, None }
 
 		protected enum MenuPanel { None, Missions, Skirmish, Multiplayer, MapEditor, Replays, GameSaves }
 
@@ -57,15 +57,22 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 		protected static MenuPanel lastGameState = MenuPanel.None;
 
 		bool newsOpen;
+		Widget scenarioPrompt;
 
-		void SwitchMenu(MenuType type)
+		void SwitchMenu(MenuType type, bool initial = false)
 		{
+			// Navigation during a return to the standalone menu takes priority over restoring
+			// the previous lobby or browser. The initial prompt handoff is not navigation.
+			if (Game.MenuLoading && !initial)
+				lastGameState = MenuPanel.None;
+
+			Game.CancelMenuAction();
 			menuType = type;
 
 			DiscordService.UpdateStatus(DiscordState.InMenu);
 
 			// Update button mouseover
-			Game.RunAfterTick(Ui.ResetTooltips);
+			Game.AfterMenuFrame(Ui.ResetTooltips);
 		}
 
 		[ObjectCreator.UseCtor]
@@ -112,15 +119,17 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 			missionsButton.OnClick = () => OpenMissionBrowserPanel(modData.MapCache.PickLastModifiedMap(MapVisibility.MissionSelector));
 
 			var hasCampaign = modData.Manifest.Missions.Length > 0;
-			var hasMissions = modData.MapCache
-				.Any(p => p.Status == MapStatus.Available && p.Visibility.HasFlag(MapVisibility.MissionSelector));
+			// The catalog is exclusively owned by its loader until completion. A user can
+			// request a destination while it loads. Resolve availability before dispatch.
+			bool? hasMissions = null;
+			bool? hasMaps = null;
+			bool HasMaps() => Game.LoadingCatalog || (hasMaps ??= modData.MapCache.Any(p => p.Visibility.HasFlag(MapVisibility.Lobby)));
+			missionsButton.IsDisabled = () => !hasCampaign && !Game.LoadingCatalog &&
+				!(hasMissions ??= modData.MapCache.Any(p => p.Status == MapStatus.Available && p.Visibility.HasFlag(MapVisibility.MissionSelector)));
 
-			missionsButton.Disabled = !hasCampaign && !hasMissions;
-
-			var hasMaps = modData.MapCache.Any(p => p.Visibility.HasFlag(MapVisibility.Lobby));
 			var skirmishButton = singleplayerMenu.Get<ButtonWidget>("SKIRMISH_BUTTON");
 			skirmishButton.OnClick = StartSkirmishGame;
-			skirmishButton.Disabled = !hasMaps;
+			skirmishButton.IsDisabled = () => !HasMaps();
 
 			var loadButton = singleplayerMenu.Get<ButtonWidget>("LOAD_BUTTON");
 			loadButton.IsDisabled = () => !LoadGameBrowserLogic.IsLoadPanelEnabled(modData.Manifest);
@@ -144,7 +153,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 				Ui.OpenWindow("MUSIC_PANEL", new WidgetArgs
 				{
 					{ "onExit", () => SwitchMenu(MenuType.Extras) },
-					{ "world", world }
+					{ "world", world ?? Game.MenuWorld }
 				});
 			};
 
@@ -152,6 +161,9 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 			var assetBrowserButton = extrasMenu.GetOrNull<ButtonWidget>("ASSETBROWSER_BUTTON");
 			if (assetBrowserButton != null)
+			{
+				// The asset browser uses the active world palettes and voxel model cache.
+				assetBrowserButton.IsDisabled = () => Game.MenuWorld == null && !Game.PreparingShellmap;
 				assetBrowserButton.OnClick = () =>
 				{
 					SwitchMenu(MenuType.None);
@@ -160,6 +172,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 						{ "onExit", () => SwitchMenu(MenuType.Extras) },
 					});
 				};
+			}
 
 			extrasMenu.Get<ButtonWidget>("CREDITS_BUTTON").OnClick = () =>
 			{
@@ -215,9 +228,35 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 				});
 			};
 
-			loadMapButton.Disabled = !hasMaps;
+			loadMapButton.IsDisabled = () => !HasMaps();
 
 			mapEditorMenu.Get<ButtonWidget>("BACK_BUTTON").OnClick = () => SwitchMenu(MenuType.Extras);
+
+			if (Game.MenuLoading)
+			{
+				// Keep the actual menu and navigation live. Defer only commands that need
+				// the catalog, mutate the order manager or open world-dependent panels.
+				foreach (var id in new[]
+				{
+					"MULTIPLAYER_BUTTON", "CONTENT_BUTTON", "MISSIONS_BUTTON",
+					"SKIRMISH_BUTTON", "LOAD_BUTTON", "ENCYCLOPEDIA_BUTTON", "REPLAYS_BUTTON",
+					"MUSIC_BUTTON", "ASSETBROWSER_BUTTON", "NEW_MAP_BUTTON", "LOAD_MAP_BUTTON",
+				})
+				{
+					var button = widget.GetOrNull<ButtonWidget>(id);
+					if (button == null)
+						continue;
+
+					var request = id == "SKIRMISH_BUTTON" ? MenuRequest.LeaveMenu : MenuRequest.WhenReady;
+
+					var click = button.OnClick;
+					button.OnClick = () => Game.WhenMenuReady(() =>
+					{
+						if (rootMenu.Parent != null && !button.IsDisabled())
+							click();
+					}, request);
+				}
+			}
 
 			var newsBG = widget.GetOrNull("NEWS_BG");
 			if (newsBG != null)
@@ -248,12 +287,31 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 			menuType = MenuType.StartupPrompts;
 
+			var history = modData.LocalHistory;
+			if (widget.GetOrNull("LOCAL_LAUNCH_MENU") is { } localMenu)
+				BindLocalLaunchMenu(localMenu, singleplayerMenu.Get<ButtonWidget>("LOCAL_LAUNCH_BUTTON"), history);
+
+			var recover = widget.GetOrNull<ButtonWidget>("RECOVER_LOCAL_GAME");
+			if (recover != null && history != null)
+			{
+				bool? canRecover = null;
+				recover.IsVisible = () => menuType == MenuType.Main && !Game.MenuActionPending && Game.Settings.Game.OfferCrashRecovery &&
+					history.Recovery != LocalLaunch.None && (Game.LoadingCatalog ||
+						(canRecover ??= history.Resolve(history.Recovery, modData.MapCache) != null));
+				recover.GetText = () => FluentProvider.GetMessage(history.Recovery == LocalLaunch.Editor ?
+					"button-reopen-saved-map" : "button-restore-skirmish");
+				recover.OnClick = () => RequestLocalLaunch(history.Recovery);
+			}
+
 			void OnIntroductionComplete()
 			{
 				void OnSysInfoComplete()
 				{
 					LoadAndDisplayNews(webServices, newsBG);
-					SwitchMenu(MenuType.Main);
+					SwitchMenu(MenuType.Main, initial: true);
+					var request = history?.TakeRequest() ?? LocalLaunch.None;
+					if (request != LocalLaunch.None)
+						RequestLocalLaunch(request);
 				}
 
 				if (SystemInfoPromptLogic.ShouldShowPrompt())
@@ -586,21 +644,175 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 		void RemoveShellmapUI()
 		{
-			rootMenu.Parent.RemoveChild(rootMenu);
+			if (Game.MenuLoading)
+				return;
+
+			if (scenarioPrompt != null && Ui.CurrentWindow() == scenarioPrompt)
+				Ui.CloseWindow();
+			scenarioPrompt = null;
+			rootMenu.Parent?.RemoveChild(rootMenu);
+		}
+
+		void BindLocalLaunchMenu(Widget menu, ButtonWidget show, LocalGameHistory history)
+		{
+			show.IsVisible = () => Game.Settings.Game.ShowDeveloperLaunchMenu && history is { Available: true };
+			show.OnClick = () => SwitchMenu(MenuType.LocalLaunches);
+			menu.IsVisible = () => menuType == MenuType.LocalLaunches;
+			var scenario = menu.Get<TextFieldWidget>("SCENARIO_ID");
+			var playScenario = menu.Get<ButtonWidget>("PLAY_SCENARIO");
+
+			void Launch(LocalLaunch mode)
+			{
+				if (scenario.HasKeyboardFocus)
+					scenario.YieldKeyboardFocus();
+
+				RequestLocalLaunch(mode, mode == LocalLaunch.Scenario ? scenario.Text.Trim() : null);
+			}
+
+			void Back()
+			{
+				if (scenario.HasKeyboardFocus)
+					scenario.YieldKeyboardFocus();
+
+				SwitchMenu(MenuType.Singleplayer);
+			}
+
+			void Bind(string id, LocalLaunch mode)
+			{
+				var button = menu.Get<ButtonWidget>(id);
+				button.IsDisabled = () => Game.MenuActionPending || history == null || !history.HasChoice(mode);
+				button.OnClick = () => Launch(mode);
+			}
+
+			Bind("RESTORE_SETUP", LocalLaunch.Setup);
+			Bind("REPEAT_MATCH", LocalLaunch.Rematch);
+			Bind("LAST_EDITOR_MAP", LocalLaunch.Editor);
+			menu.Get<ButtonWidget>("BACK_BUTTON").OnClick = Back;
+
+			scenario.IsDisabled = () => Game.MenuActionPending;
+			playScenario.IsDisabled = () => Game.MenuActionPending || string.IsNullOrWhiteSpace(scenario.Text);
+			playScenario.OnClick = () => Launch(LocalLaunch.Scenario);
+			scenario.OnEnterKey = _ =>
+			{
+				if (!playScenario.IsDisabled())
+					playScenario.OnClick();
+
+				return true;
+			};
+
+			scenario.OnEscKey = _ =>
+			{
+				Back();
+				return true;
+			};
+		}
+
+		void RequestLocalLaunch(LocalLaunch mode, string scenarioId = null)
+		{
+			Game.WhenMenuReady(() =>
+			{
+				var history = modData.LocalHistory;
+				var map = history.Resolve(mode, modData.MapCache, scenarioId);
+				if (map == null || !history.BeginLaunch())
+				{
+					Log.Write("debug", $"Startup.LocalLaunch unavailable {mode}");
+					LocalLaunchUnavailable(mode);
+					return;
+				}
+
+				Log.Write("debug", $"Startup.LocalLaunch {mode}");
+				switch (mode)
+				{
+					case LocalLaunch.Setup:
+					case LocalLaunch.Rematch:
+						ConnectSkirmish(map.Uid, mode);
+						break;
+					case LocalLaunch.Editor:
+						LoadMapIntoEditor(map.Uid);
+						break;
+					case LocalLaunch.Scenario:
+						ConnectScenario(map.Uid);
+						break;
+				}
+			}, MenuRequest.LeaveMenu);
+		}
+
+		void LocalLaunchUnavailable(LocalLaunch mode)
+		{
+			var reason = mode == LocalLaunch.Scenario ? "prompt-local-scenario-unavailable" : "prompt-local-start-unavailable";
+			ConfirmationDialogs.ButtonPrompt(modData, "prompt-local-start-title", reason,
+				onConfirm: () => Game.ResumeMenuBackground(rootMenu));
+		}
+
+		void ConnectScenario(string map)
+		{
+			var previous = menuType;
+			SwitchMenu(MenuType.None);
+
+			void Abort(bool failed)
+			{
+				scenarioPrompt = null;
+				Game.Disconnect();
+				SwitchMenu(previous);
+				if (failed)
+					LocalLaunchUnavailable(LocalLaunch.Scenario);
+				else
+					Game.ResumeMenuBackground(rootMenu);
+			}
+
+			var manager = Game.JoinServer(Game.CreateLocalServer(map, advertiseOnLan: false), "");
+			var deadline = Game.RunTime + 15000;
+			var ready = false;
+			ConfirmationDialogs.ButtonPrompt(modData, "prompt-local-scenario-title", "prompt-local-scenario-connecting",
+				onCancel: () => Abort(false));
+			var prompt = scenarioPrompt = Ui.CurrentWindow();
+
+			// Tie the wait to the dialog. Cancelling must never leave a lobby subscription
+			// that could issue Ready to a later session. A refused start is also cancellable.
+			void Tick()
+			{
+				if (Game.RunTime >= deadline || manager.Connection is NetworkConnection { ConnectionState: ConnectionState.NotConnected } ||
+					(manager.LocalClient != null && manager.LobbyInfo.GlobalSettings.Map != map))
+				{
+					Game.RunAfterTick(() =>
+					{
+						if (scenarioPrompt == prompt && Ui.CurrentWindow() == prompt)
+						{
+							Ui.CloseWindow();
+							Abort(true);
+						}
+					});
+
+					return;
+				}
+
+				if (!ready && manager.LocalClient != null)
+				{
+					ready = true;
+					manager.IssueOrder(Order.Command("option gamespeed default"));
+					manager.IssueOrder(Order.Command($"state {Session.ClientState.Ready}"));
+				}
+			}
+
+			prompt.AddChild(new LogicTickerWidget { OnTick = Tick });
 		}
 
 		void StartSkirmishGame()
 		{
-			SwitchMenu(MenuType.None);
-
 			var map = modData.MapCache.ChooseInitialMap(modData.MapCache.PickLastModifiedMap(MapVisibility.Lobby) ?? Game.Settings.Server.Map, Game.CosmeticRandom);
 			Game.Settings.Server.Map = map;
 			Game.Settings.Save();
 
-			ConnectionLogic.Connect(Game.CreateLocalServer(map, isSkirmish: true),
+			ConnectSkirmish(map, LocalLaunch.None);
+		}
+
+		void ConnectSkirmish(string map, LocalLaunch mode)
+		{
+			SwitchMenu(MenuType.None);
+			ConnectionLogic.Connect(Game.CreateLocalServer(map, isSkirmish: true, localLaunch: mode),
 				"",
 				OpenSkirmishLobbyPanel,
-				() => { Game.CloseServer(); SwitchMenu(MenuType.Main); });
+				() => { Game.Disconnect(); SwitchMenu(MenuType.Main); Game.ResumeMenuBackground(rootMenu); });
 		}
 
 		void OpenMissionBrowserPanel(string map)
@@ -628,7 +840,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 			SwitchMenu(MenuType.None);
 			Game.OpenWindow("SERVER_LOBBY", new WidgetArgs
 			{
-				{ "onExit", () => { Game.Disconnect(); SwitchMenu(MenuType.Singleplayer); } },
+				{ "onExit", () => { Game.Disconnect(); SwitchMenu(MenuType.Singleplayer); Game.ResumeMenuBackground(rootMenu); } },
 				{ "onStart", () => { RemoveShellmapUI(); lastGameState = MenuPanel.Skirmish; } },
 				{ "skirmishMode", true }
 			});
@@ -679,6 +891,9 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 		void OpenMenuBasedOnLastGame()
 		{
+			if (Game.MenuLoading && (Ui.CurrentWindow() != null || Game.MenuActionPending))
+				lastGameState = MenuPanel.None;
+
 			switch (lastGameState)
 			{
 				case MenuPanel.Missions:

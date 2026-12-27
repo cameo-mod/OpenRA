@@ -134,5 +134,79 @@ namespace OpenRA.Test
 			}));
 			Assert.That(actor.TokenValid(nested), Is.False);
 		}
+
+		sealed class VariableSource(Func<IEnumerable<VariableObserver>> factory) : IObservesVariables
+		{
+			public IEnumerable<VariableObserver> GetVariableObservers() => factory();
+		}
+
+		[Test]
+		public void GrantDuringRegistrationUsesOnlyEarlierObservers()
+		{
+			var actor = CreateActor();
+			var events = new List<string>();
+			IEnumerable<VariableObserver> Register()
+			{
+				yield return new VariableObserver((_, v) => events.Add($"first {v["ready"]}"), new HashSet<string> { "ready" });
+				actor.GrantCondition("ready");
+				yield return new VariableObserver((_, v) => events.Add($"second {v["ready"]}"), ["ready"]);
+			}
+
+			actor.AddTrait(new VariableSource(Register));
+			actor.Initialize(false);
+			actor.GrantCondition("ready");
+			Assert.That(events, Is.EqualTo(new[]
+			{
+				"first 1", "first 1", "second 1", "first 2", "second 2"
+			}));
+		}
+
+		[Test]
+		public void NestedActorCreationKeepsSubscriptionsSeparate()
+		{
+			var parent = CreateActor();
+			var child = new Actor(parent.World, null, new TypeDictionary());
+			var events = new List<string>();
+			child.AddTrait(new Observers(new VariableObserver((_, v) => events.Add($"child {v["active"]}"), ["active"])));
+
+			void StartChild(Actor self, IReadOnlyDictionary<string, int> variables)
+			{
+				events.Add($"parent {variables["active"]}");
+				if (variables["active"] == 0)
+					child.Initialize(false);
+			}
+
+			parent.AddTrait(new Observers(
+				new VariableObserver(StartChild, ["active"]),
+				new VariableObserver((_, v) => events.Add($"next {v["active"]}"), ["active"])));
+			parent.Initialize(false);
+			parent.GrantCondition("active");
+			child.GrantCondition("active");
+			Assert.That(events, Is.EqualTo(new[]
+			{
+				"parent 0", "child 0", "next 0", "parent 1", "next 1", "child 1"
+			}));
+		}
+
+		[Test]
+		public void FailedRegistrationDoesNotContaminateTheNextActor()
+		{
+			var first = CreateActor();
+			var second = new Actor(first.World, null, new TypeDictionary());
+			var calls = 0;
+			IEnumerable<VariableObserver> Fail()
+			{
+				yield return new VariableObserver((_, _) => calls++, ["ready"]);
+				throw new InvalidOperationException();
+			}
+
+			first.AddTrait(new VariableSource(Fail));
+			Assert.Throws<InvalidOperationException>(() => first.Initialize(false));
+
+			second.AddTrait(new Observers(new VariableObserver((_, _) => calls += 10, ["ready"])));
+			second.Initialize(false);
+			second.GrantCondition("ready");
+			Assert.That(calls, Is.EqualTo(20));
+		}
 	}
 }

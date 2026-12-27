@@ -409,6 +409,12 @@ namespace OpenRA.Platforms.Default
 			}
 		}
 
+		public void ShowDefaultCursor()
+		{
+			VerifyThreadAffinity();
+			SDL.SDL_ShowCursor((int)SDL.SDL_bool.SDL_TRUE);
+		}
+
 		public void SetHardwareCursor(IHardwareCursor cursor)
 		{
 			VerifyThreadAffinity();

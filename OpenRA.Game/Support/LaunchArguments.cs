@@ -34,6 +34,12 @@ namespace OpenRA
 		[Desc("Automatically start playing the given map.")]
 		public string Map;
 
+		[Desc("Explicit local developer start in a supporting mod: Setup, Rematch, Editor or Scenario.")]
+		public string Startup;
+
+		[Desc("Installed scenario UID or exact package filename for a local developer start.")]
+		public string Scenario;
+
 		public LaunchArguments(Arguments args)
 		{
 			if (args == null)

@@ -91,12 +91,19 @@ namespace OpenRA.Mods.Common.Traits
 				foreach (var locomotor in locomotors)
 					locomotor.CellCostChanged += movePaths.CostChanged;
 			}
+			HierarchicalPathFinder CreatePathfinder(Locomotor locomotor, BlockedByActor blockedBy)
+			{
+				if (Game.MenuLoading)
+					Game.PumpStartupMenu();
+				return new HierarchicalPathFinder(world, locomotor, w.ActorMap, blockedBy);
+			}
+
 			hierarchicalPathFindersBlockedByNoneByLocomotor = locomotors.ToDictionary(
 				locomotor => locomotor,
-				locomotor => new HierarchicalPathFinder(world, locomotor, w.ActorMap, BlockedByActor.None));
+				locomotor => CreatePathfinder(locomotor, BlockedByActor.None));
 			hierarchicalPathFindersBlockedByImmovableByLocomotor = locomotors.ToDictionary(
 				locomotor => locomotor,
-				locomotor => new HierarchicalPathFinder(world, locomotor, w.ActorMap, BlockedByActor.Immovable));
+				locomotor => CreatePathfinder(locomotor, BlockedByActor.Immovable));
 		}
 
 		/// <summary>

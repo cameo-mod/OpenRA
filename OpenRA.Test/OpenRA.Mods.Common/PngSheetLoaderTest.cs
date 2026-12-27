@@ -12,6 +12,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Numerics;
 using System.Threading.Tasks;
@@ -99,6 +100,61 @@ namespace OpenRA.Test
 				Assert.That(sprite.Channel, Is.EqualTo(reference.Channel));
 				Assert.That(sprite.Sheet.GetData(), Is.EqualTo(reference.Sheet.GetData()));
 				Assert.That(frames[i].Data, Is.EqualTo(packed));
+			}
+		}
+
+		[TestCase(SpriteFrameType.Indexed8)]
+		[TestCase(SpriteFrameType.Rgb24)]
+		[TestCase(SpriteFrameType.Rgba32)]
+		public void CachedSheetsUseExactSourceAndKeepIndependentFrames(SpriteFrameType type)
+		{
+			var directory = Directory.CreateTempSubdirectory("OpenRA-png-");
+			try
+			{
+				using var cache = new StartupCache(directory.FullName, 8);
+				var image = Image(type, 512, 256, new() { { "FrameSize", "256,256" }, { "Offset", "3,-4" } });
+				var source = image.Save(CompressionLevel.NoCompression);
+				var expected = Load(image);
+				ISpriteFrame[] Decode(byte[] data)
+				{
+					using var stream = new MemoryStream(data);
+					Assert.That(new PngSheetLoader().TryParseSprite(stream, "test.png", cache, out var frames, out _), Is.True);
+					return frames;
+				}
+
+				var first = Decode(source);
+				Assert.That(cache.Size, Is.Positive);
+				first[1].Data[0] ^= 0xff;
+				var warm = Decode(source);
+				Assert.That(cache.Hits, Is.EqualTo(1));
+				Assert.That(warm, Has.Length.EqualTo(expected.Length));
+				for (var i = 0; i < warm.Length; i++)
+				{
+					Assert.That(warm[i].Type, Is.EqualTo(expected[i].Type));
+					Assert.That(warm[i].Size, Is.EqualTo(expected[i].Size));
+					Assert.That(warm[i].Offset, Is.EqualTo(expected[i].Offset));
+					Assert.That(warm[i].Data, Is.EqualTo(expected[i].Data));
+				}
+
+				File.WriteAllBytes(directory.GetFiles("*.ora-cache").Single().FullName, [1, 2, 3]);
+				Assert.That(Decode(source)[0].Data, Is.EqualTo(expected[0].Data));
+				Assert.That(cache.Hits, Is.EqualTo(1));
+
+				image.Data[0] ^= 0xff;
+				var edited = image.Save(CompressionLevel.NoCompression);
+				Assert.That(edited.Length, Is.EqualTo(source.Length));
+				Assert.That(Decode(edited)[0].Data[0], Is.EqualTo(image.Data[0]));
+				Assert.That(cache.Hits, Is.EqualTo(1));
+				image.EmbeddedData["Offset"] = "2,-3";
+				Assert.That(Decode(image.Save(CompressionLevel.NoCompression))[1].Offset, Is.EqualTo(new Vector2(2, -3)));
+				Assert.That(cache.Hits, Is.EqualTo(1));
+				cache.SetLimit(0);
+				Assert.That(Decode(source)[1].Data, Is.EqualTo(expected[1].Data));
+				Assert.That(cache.Size, Is.Zero);
+			}
+			finally
+			{
+				directory.Delete(true);
 			}
 		}
 
