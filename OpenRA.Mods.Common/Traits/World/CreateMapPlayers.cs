@@ -104,6 +104,8 @@ namespace OpenRA.Mods.Common.Traits
 			{
 				var player = new Player(w, null, kv.Value, playerRandom);
 				worldPlayers.Add(player);
+				if (Game.MenuLoading)
+					Game.PumpStartupMenu();
 
 				if (kv.Value.OwnsWorld)
 				{
@@ -135,6 +137,8 @@ namespace OpenRA.Mods.Common.Traits
 
 				var player = new Player(w, client, players[kv.Value.PlayerReference], playerRandom, deck, reserved);
 				worldPlayers.Add(player);
+				if (Game.MenuLoading)
+					Game.PumpStartupMenu();
 
 				if (client.Index == Game.LocalClientId)
 					localPlayer = player;

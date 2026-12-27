@@ -61,6 +61,13 @@ namespace OpenRA.Mods.Common.Traits
 
 		void IWorldLoaded.WorldLoaded(World world, WorldRenderer wr)
 		{
+			// The active menu owns input focus, submenu state and any first-run prompts.
+			if (world.Type == WorldType.Shellmap && Game.LoadingMenuRoot is Widget menu && menu.Id == info.ShellmapRoot)
+			{
+				root = menu;
+				return;
+			}
+
 			if (!world.IsLoadingGameSave && info.ClearRoot)
 				Ui.ResetAll();
 

@@ -149,6 +149,118 @@ namespace OpenRA.Test
 			}
 		}
 
+		[Test]
+		public void ShellmapOnlyOpensRequestedFilesAndSharesTheirFrames()
+		{
+			var fs = new FakeFileSystem();
+			fs.Indexed.With("shared.shp", 10, 20, 30).With("unused.shp", 8);
+			fs.Unindexed.With("loose.shp", 5);
+			using var cache = Cache(null, fs, null);
+			var first = cache.ReserveSprites("shared.shp", [0, 2], Location);
+			var second = cache.ReserveSprites("shared.shp", [1, 2], Location);
+			var loose = cache.ReserveSprites("loose.shp", default, Location);
+			cache.ReserveSprites("unused.shp", default, Location);
+			cache.DeferShellmapSprites(null);
+
+			Assert.That(fs.Indexed.Reads, Is.Zero);
+			Assert.That(cache.SheetBuilders.Values.SelectMany(builder => builder.AllSheets), Is.Empty);
+			var b = cache.ResolveSprites(second);
+			var a = cache.ResolveSprites(first);
+			Assert.That(fs.Indexed.Reads, Is.EqualTo(1));
+			Assert.That(fs.Unindexed.Reads, Is.Zero);
+			Assert.That(a[1], Is.Null);
+			Assert.That(b[0], Is.Null);
+			Assert.That(a[2], Is.SameAs(b[2]));
+			Assert.That(cache.ResolveSprites(loose)[0].Sheet, Is.SameAs(a[0].Sheet));
+			Assert.That(fs.Unindexed.Reads, Is.EqualTo(1));
+			Assert.That(fs.Indexed.Reads, Is.EqualTo(1));
+			Assert.Throws<InvalidOperationException>(() => cache.ResolveSprites(first));
+			Assert.Throws<InvalidOperationException>(() => cache.LoadReservations(null));
+		}
+
+		[Test]
+		public void DeferredShellmapPreservesOverridesAndAdjustedFrames()
+		{
+			var fs = new FakeFileSystem();
+			fs.Indexed.With("shared.shp", 1);
+			var map = new FakePackage("map").With("shared.shp", 2, 3);
+			using var cache = Cache(null, fs, map);
+			var normal = cache.ReserveSprites("shared.shp", default, Location);
+			var remapped = cache.ReserveSprites("shared.shp", [1, 0], Location, (frame, index, count) =>
+				new FakeFrame(42, frame.Data[0] + index + count));
+			cache.DeferShellmapSprites(null);
+			var adjusted = cache.ResolveSprites(remapped);
+			Assert.That(adjusted[1].Bounds.Height, Is.EqualTo(5));
+			Assert.That(adjusted[0].Bounds.Height, Is.EqualTo(5));
+			Assert.That(cache.ResolveSprites(normal)[0].Bounds.Height, Is.EqualTo(1));
+			Assert.That(fs.Indexed.Reads, Is.Zero);
+			Assert.That(map.Reads, Is.EqualTo(1));
+		}
+
+		[TestCase(true, false)]
+		[TestCase(false, false)]
+		[TestCase(false, true)]
+		public void AdjustmentsRespectSelectionOrderAndMaskSource(bool deferred, bool unindexed)
+		{
+			static ISpriteFrame ApplyMask(ISpriteFrame frame, int index, int total)
+				=> new FakeFrame(1, index + 1);
+
+			var fs = new FakeFileSystem();
+			fs.Indexed.With("art.shp", 1, 2);
+			(unindexed ? fs.Unindexed : fs.Indexed).With("mask.shp", 1, 2);
+			using var pool = deferred ? null : new SpriteCachePool(64, 64);
+
+			(Sprite Forward, Sprite Reverse) LoadPair()
+			{
+				using var cache = Cache(pool, fs, null);
+				var key = cache.SourceIdOf("mask.shp");
+				var forward = cache.ReserveSprites("art.shp", [0, 1], Location, ApplyMask, cacheKey: key);
+				var reverse = cache.ReserveSprites("art.shp", [1, 0], Location, ApplyMask, cacheKey: key);
+				var same = cache.ReserveSprites("art.shp", [1, 0], Location, ApplyMask, cacheKey: key);
+				if (deferred)
+					cache.DeferShellmapSprites(null);
+				else
+					cache.LoadReservations(null);
+
+				var b = cache.ResolveSprites(reverse)[0];
+				var a = cache.ResolveSprites(forward)[0];
+				Assert.That(a.Bounds.Height, Is.EqualTo(1));
+				Assert.That(b.Bounds.Height, Is.EqualTo(2));
+				Assert.That(cache.ResolveSprites(same)[0], Is.SameAs(b));
+				return (a, b);
+			}
+
+			var first = LoadPair();
+			if (deferred)
+				return;
+
+			var second = LoadPair();
+			Assert.That(ReferenceEquals(first.Forward, second.Forward), Is.EqualTo(!unindexed));
+			Assert.That(ReferenceEquals(first.Reverse, second.Reverse), Is.EqualTo(!unindexed));
+		}
+
+		[Test]
+		public void DeferredShellmapDoesNotMutateTheGamePool()
+		{
+			var fs = new FakeFileSystem();
+			fs.Indexed.With("a.shp", 1);
+			using var pool = new SpriteCachePool(64, 64);
+			using var shared = Cache(pool, fs, null);
+			Assert.Throws<InvalidOperationException>(() => shared.DeferShellmapSprites(null));
+			using var menu = Cache(null, fs, null);
+			var token = menu.ReserveSprites("a.shp", default, Location);
+			var missing = menu.ReserveSprites("missing.shp", default, Location);
+			menu.DeferShellmapSprites(null);
+			var sprite = menu.ResolveSprites(token)[0];
+			Assert.That(pool.LoadCounter, Is.Zero);
+			Assert.That(pool.ResidentBytes, Is.Zero);
+			Assert.Throws<FileNotFoundException>(() => menu.ResolveSprites(missing));
+			menu.Dispose();
+			Assert.That(menu.SheetBuilders[SheetType.Indexed].Current, Is.Null);
+			Assert.That(Load(pool, fs, null, "a.shp").Sheet, Is.Not.SameAs(sprite.Sheet));
+			Assert.That(fs.Indexed.Reads, Is.EqualTo(2));
+		}
+
 		[TestCase(true)]
 		[TestCase(false)]
 		public void PacksByHeightThenReservationOrder(bool pooled)
@@ -595,6 +707,8 @@ namespace OpenRA.Test
 					Assert.That(mapA.SourceIdOf("a.shp"), Is.Not.EqualTo(one.SourceIdOf("a.shp")), "the map's file is another source");
 					Assert.That(mapB.SourceIdOf("a.shp"), Is.Not.EqualTo(mapA.SourceIdOf("a.shp")), "different bytes");
 					Assert.That(mapA2.SourceIdOf("a.shp"), Is.EqualTo(mapA.SourceIdOf("a.shp")), "same bytes in a new package instance");
+					Assert.That(one.SourceIdOf(null), Is.Null);
+					Assert.That(one.SourceIdOf(""), Is.Null);
 					Assert.That(one.SourceIdOf("u.shp"), Is.InstanceOf<UnpooledSpriteKey>());
 					Assert.That(one.SourceIdOf("u.shp"), Is.EqualTo(two.SourceIdOf("u.shp")), "still deduplicates inside one load");
 					Assert.That(noPool.SourceIdOf("a.shp"), Is.EqualTo("a.shp"), "without a pool the name is enough");

@@ -112,7 +112,37 @@ namespace OpenRA.FileFormats
 
 		public int PixelStride => Type == SpriteFrameType.Indexed8 ? 1 : Type == SpriteFrameType.Rgb24 ? 3 : 4;
 
+		// Cache only the expensive inflation and filtering of large sprites. Palette, text
+		// (including frame bounds and offsets) and all other metadata still come from the PNG.
+		public static Png LoadSprite(Stream stream, StartupCache cache)
+		{
+			if (cache is not { Enabled: true } || !stream.CanSeek)
+				return new Png(stream);
+
+			var length = stream.Length - stream.Position;
+			if (length is < 131072 or > 8 * 1024 * 1024)
+				return new Png(stream);
+
+			// Use one snapshot so that a file edited during load cannot poison another entry.
+			var buffer = ArrayPool<byte>.Shared.Rent((int)length);
+			try
+			{
+				var source = buffer.AsSpan(0, (int)length);
+				stream.ReadExactly(source);
+				var key = StartupCache.Key("png-brotli-v1", "", source);
+				using var snapshot = new MemoryStream(buffer, 0, source.Length, false);
+				return new Png(snapshot, cache, key);
+			}
+			finally
+			{
+				ArrayPool<byte>.Shared.Return(buffer);
+			}
+		}
+
 		public Png(Stream s)
+			: this(s, null, null) { }
+
+		Png(Stream s, StartupCache cache, string cacheKey)
 		{
 			if (!Verify(s))
 				throw new InvalidDataException("PNG Signature is bogus");
@@ -120,6 +150,8 @@ namespace OpenRA.FileFormats
 			s.Position += 8;
 			var headerParsed = false;
 			var dataParsed = false;
+			var cached = false;
+			var canCache = false;
 			byte bitDepth = 8;
 			Type = SpriteFrameType.Rgba32;
 
@@ -170,7 +202,11 @@ namespace OpenRA.FileFormats
 						if (interlace != 0)
 							throw new InvalidDataException("Interlacing not supported");
 
-						Data = new byte[Width * Height * PixelStride];
+						var size = Width * Height * PixelStride;
+						canCache = cache != null && size is > 0 and <= 32 * 1024 * 1024;
+						var pixels = canCache ? cache.Read(cacheKey) : null;
+						Data = new byte[size];
+						cached = pixels != null && BrotliDecoder.TryDecompress(pixels, Data, out var written) && written == size;
 
 						// Skip CRC.
 						s.Seek(4, SeekOrigin.Current);
@@ -229,6 +265,14 @@ namespace OpenRA.FileFormats
 					}
 
 					case ChunkIDAT:
+						if (cached)
+						{
+							// A validated hit came from the exact same source, including every IDAT.
+							s.Seek(length + 4, SeekOrigin.Current);
+							dataParsed = true;
+							break;
+						}
+
 						if (dataParsed)
 							throw new InvalidDataException("Invalid PNG file - discontinuous IDAT chunks.");
 
@@ -272,6 +316,13 @@ namespace OpenRA.FileFormats
 
 						// Skip CRC.
 						s.Seek(4, SeekOrigin.Current);
+						if (canCache && dataParsed)
+						{
+							cache.RecordSprites(cached);
+							if (!cached)
+								CachePixels(cache, cacheKey);
+						}
+
 						return;
 					}
 
@@ -282,6 +333,22 @@ namespace OpenRA.FileFormats
 						break;
 					}
 				}
+			}
+		}
+
+		void CachePixels(StartupCache cache, string key)
+		{
+			// Sparse sheets can inflate to tens of MiB. Skip those without a useful size saving.
+			var capacity = Math.Min(Data.Length / 2, 8 * 1024 * 1024);
+			var buffer = ArrayPool<byte>.Shared.Rent(capacity);
+			try
+			{
+				if (BrotliEncoder.TryCompress(Data, buffer.AsSpan(0, capacity), out var length, quality: 1, window: 22))
+					cache.Write(key, buffer.AsSpan(0, length));
+			}
+			finally
+			{
+				ArrayPool<byte>.Shared.Return(buffer);
 			}
 		}
 

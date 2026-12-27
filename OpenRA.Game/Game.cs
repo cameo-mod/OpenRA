@@ -29,7 +29,7 @@ using OpenRA.Widgets;
 namespace OpenRA
 {
 	[IncludeStaticFluentReferences(typeof(Server.Server), typeof(Player), typeof(UnitOrders), typeof(OrderManager))]
-	public static class Game
+	public static partial class Game
 	{
 		[FluentReference("filename")]
 		const string SavedScreenshot = "notification-saved-screenshot";
@@ -165,9 +165,9 @@ namespace OpenRA
 		{
 			return Ui.OpenWindow(widget, new WidgetArgs(args)
 			{
-				{ "world", worldRenderer.World },
+				{ "world", MenuWorld },
 				{ "orderManager", OrderManager },
-				{ "worldRenderer", worldRenderer },
+				{ "worldRenderer", MenuRenderer },
 			});
 		}
 
@@ -198,13 +198,21 @@ namespace OpenRA
 			if (preview.Status != MapStatus.Available)
 				throw new InvalidDataException($"Invalid map uid: {uid}");
 
-			StartGame(preview.ToMap(), type);
+			// The menu never needs to populate a game atlas. Reuse a filled pool after
+			// play, or keep loading only the scene's art if the player disabled reuse.
+			var onDemand = type == WorldType.Shellmap && ModData.LoadScreen is IStartupMenu &&
+				Settings.Game.LoadShellmapSpritesOnDemand && ModData.SpriteCachePool is null or { SessionCount: 0 };
+			var cancellation = type == WorldType.Shellmap ? startup?.ShellmapRules?.Token ?? default : default;
+			StartGame(preview.ToMap(onDemand, cancellation), type);
 		}
 
 		internal static void StartGame(Map map, WorldType type)
 		{
 			// Dispose of the old world before creating a new one.
 			worldRenderer?.Dispose();
+			worldRenderer = null;
+			if (type != WorldType.Shellmap && ModData.LoadScreen is IStartupMenu menu)
+				menu.EndMenuMusic();
 
 			Cursor.SetCursor(null);
 			BeforeGameStart();
@@ -216,6 +224,20 @@ namespace OpenRA
 			{
 				using (new PerfTimer("NewWorld.PrepareMap"))
 					ModData.PrepareMap(map);
+
+				// Until construction starts, no world or renderer owns the map. A lobby
+				// chosen during rules or music loading can safely use the standalone menu.
+				if (StartupCancelled || (type == WorldType.Shellmap && LeavingStartupMenu))
+				{
+					map.Dispose();
+					if (!StartupCancelled)
+					{
+						Cursor.SetCursor(ChromeMetrics.Get<string>("DefaultCursor"));
+						Log.Write("debug", $"Startup.SkippedShellmap {RunTime} ms");
+					}
+
+					return;
+				}
 
 				// The depth buffer needs to be initialized with enough range to cover:
 				//  - the height of the screen
@@ -240,39 +262,59 @@ namespace OpenRA
 				worldRenderer = new WorldRenderer(ModData, OrderManager.World);
 
 			// Proactively collect memory during loading to reduce peak memory.
-			using (new PerfTimer("GC.Collect (pre-LoadComplete)"))
-				GC.Collect();
+			if (!MenuLoading)
+				using (new PerfTimer("GC.Collect (pre-LoadComplete)"))
+					GC.Collect();
 
 			using (new PerfTimer("LoadComplete"))
 				OrderManager.World.LoadComplete(worldRenderer);
 
 			// Proactively collect memory during loading to reduce peak memory.
-			using (new PerfTimer("GC.Collect (post-LoadComplete)"))
-				GC.Collect();
+			if (!MenuLoading)
+				using (new PerfTimer("GC.Collect (post-LoadComplete)"))
+					GC.Collect();
 
 			if (OrderManager.GameStarted)
 				return;
 
-			Ui.MouseFocusWidget = null;
-			Ui.KeyboardFocusWidget = null;
+			if (!MenuLoading)
+			{
+				Ui.MouseFocusWidget = null;
+				Ui.KeyboardFocusWidget = null;
+			}
 
 			OrderManager.StartGame();
 			worldRenderer.RefreshPalette();
 			Cursor.SetCursor(ChromeMetrics.Get<string>("DefaultCursor"));
 
-			// Now loading is completed, now is the ideal time to run a GC and compact the LOH.
-			// - All the temporary garbage created during loading can be collected.
-			// - Live objects are likely to live for the length of the game or longer,
-			//   thus promoting them into a higher generation is not an issue.
-			// - We can remove any fragmentation in the LOH caused by temporary loading garbage.
-			// - A loading screen is visible, so a delay won't matter to the user.
-			//   Much better to clean up now then to drop frames during gameplay for GC pauses.
-			GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-			GC.Collect();
+			// An interactive menu must keep servicing input while the shellmap finishes.
+			if (MenuLoading)
+			{
+				map.Sequences.SpriteCache.PrepareShellmapTextures();
+				GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: false, compacting: false);
+				WaitForMenuIdle();
+			}
+			else
+			{
+				// Now loading is completed, now is the ideal time to run a GC and compact the LOH.
+				// - All the temporary garbage created during loading can be collected.
+				// - Live objects are likely to live for the length of the game or longer,
+				//   thus promoting them into a higher generation is not an issue.
+				// - We can remove any fragmentation in the LOH caused by temporary loading garbage.
+				// - A loading screen is visible, so a delay won't matter to the user.
+				//   Much better to clean up now then to drop frames during gameplay for GC pauses.
+				GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+				GC.Collect();
+			}
 
 			// PostLoadComplete is designed for anything that should trigger at the very end of loading.
 			// e.g. audio notifications that the game is starting.
 			OrderManager.World.PostLoadComplete(worldRenderer);
+			if (MenuLoading)
+				((IStartupMenu)ModData.LoadScreen).EndMenuMusic();
+
+			if (type == WorldType.Editor)
+				ModData.LocalHistory?.RememberEditor(map);
 
 			AfterGameStart();
 		}
@@ -356,8 +398,9 @@ namespace OpenRA
 		{
 			Initialize(new Arguments(args));
 
-			// Proactively collect memory during loading to reduce peak memory.
-			GC.Collect();
+			// Keep direct map, replay and connection launches on their regular collection path.
+			if (!startupMenuPresented)
+				GC.Collect();
 			return Run();
 		}
 
@@ -497,6 +540,9 @@ namespace OpenRA
 		public static void InitializeMod(Manifest manifest, Arguments args)
 		{
 			// Clear static state if we have switched mods
+			startup = null;
+			startupMenuPresented = false;
+			deferCatalog = false;
 			LobbyInfoChanged = () => { };
 			ConnectionStateChanged = (om, p, conn) => { };
 			BeforeGameStart = () => { };
@@ -532,11 +578,14 @@ namespace OpenRA
 			ModData.InitializeLoaders(ModData.DefaultFileSystem);
 			Renderer.InitializeFonts(ModData);
 
-			using (new PerfTimer("LoadMaps"))
-				ModData.MapCache.LoadMaps(ModData);
+			deferCatalog = CanOpenStartupMenu(args);
+			if (deferCatalog)
+				ModData.LocalHistory.Configure(new LaunchArguments(args));
+			if (!deferCatalog)
+				LoadCatalog();
 
 			Cursor?.Dispose();
-			Cursor = new CursorManager(ModData);
+			Cursor = deferCatalog ? null : new CursorManager(ModData);
 
 			var metadata = ModData.Manifest.Metadata;
 			if (!string.IsNullOrEmpty(metadata.WindowTitleTranslated))
@@ -568,11 +617,25 @@ namespace OpenRA
 
 		public static void LoadShellMap()
 		{
+			if (!deferCatalog)
+				ModData.LocalHistory?.EndSession();
+			if (ModData.LoadScreen is IStartupMenu menu && (deferCatalog || !Settings.Game.ShowShellmap))
+			{
+				LoadStartupMenu(menu);
+				return;
+			}
+
+			StartShellmap();
+		}
+
+		static void StartShellmap()
+		{
 			var shellmap = ChooseShellmap();
 			using (new PerfTimer("StartGame"))
 			{
 				StartGame(shellmap, WorldType.Shellmap);
-				OnShellmapLoaded();
+				if (!StartupCancelled)
+					OnShellmapLoaded();
 			}
 		}
 
@@ -618,7 +681,7 @@ namespace OpenRA
 			}
 		}
 
-		static RunStatus state = RunStatus.Running;
+		static volatile RunStatus state = RunStatus.Running;
 		public static event Action OnQuit = () => { };
 
 		// Note: These delayed actions should only be used by widgets or disposing objects
@@ -627,6 +690,15 @@ namespace OpenRA
 
 		public static void RunAfterTick(Action a) { delayedActions.Add(a, RunTime); }
 		public static void RunAfterDelay(int delayMilliseconds, Action a) { delayedActions.Add(a, RunTime + delayMilliseconds); }
+
+		static void CapturePendingScreenshot()
+		{
+			if (takeScreenshot)
+			{
+				takeScreenshot = false;
+				TakeScreenshotInner();
+			}
+		}
 
 		static void TakeScreenshotInner()
 		{
@@ -786,11 +858,7 @@ namespace OpenRA
 				using (new PerfSample("render_flip"))
 					Renderer.EndFrame(new DefaultInputHandler(OrderManager.World));
 
-				if (takeScreenshot)
-				{
-					takeScreenshot = false;
-					TakeScreenshotInner();
-				}
+				CapturePendingScreenshot();
 			}
 
 			if (worldRenderer != null)
@@ -958,6 +1026,7 @@ namespace OpenRA
 			}
 
 			worldRenderer?.Dispose();
+			ModData.LocalHistory?.EndSession();
 			ModData.Dispose();
 			ChromeProvider.Deinitialize();
 
@@ -980,6 +1049,7 @@ namespace OpenRA
 
 			OrderManager.Dispose();
 			CloseServer();
+			ModData.LocalHistory?.EndSession();
 			JoinLocal();
 		}
 
@@ -1005,14 +1075,15 @@ namespace OpenRA
 			return server.GetEndpointForLocalConnection();
 		}
 
-		public static ConnectionTarget CreateLocalServer(string map, bool isSkirmish = false)
+		public static ConnectionTarget CreateLocalServer(string map, bool isSkirmish = false,
+			LocalLaunch localLaunch = LocalLaunch.None, bool advertiseOnLan = true)
 		{
 			var settings = new ServerSettings()
 			{
 				Name = "Skirmish Game",
 				Map = map,
 				AdvertiseOnline = false,
-				AdvertiseOnLocalNetwork = !isSkirmish
+				AdvertiseOnLocalNetwork = !isSkirmish && advertiseOnLan
 			};
 
 			// Always connect to local games using the same loopback connection
@@ -1023,6 +1094,12 @@ namespace OpenRA
 				new(IPAddress.Loopback, 0)
 			};
 			server = new Server.Server(endpoints, settings, ModData, isSkirmish ? ServerType.Skirmish : ServerType.Local);
+			if (isSkirmish && localLaunch is LocalLaunch.Setup or LocalLaunch.Rematch)
+			{
+				server.InitialSkirmish = ModData.LocalHistory?.SetupFor(localLaunch);
+				if (localLaunch == LocalLaunch.Rematch)
+					server.PendingRematch = server.InitialSkirmish;
+			}
 
 			return server.GetEndpointForLocalConnection();
 		}

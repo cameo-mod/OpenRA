@@ -28,7 +28,7 @@ namespace OpenRA.Mods.Common.Widgets
 		[ObjectCreator.UseCtor]
 		public ColorBlockWidget(ModData modData)
 		{
-			modRules = modData.DefaultRules;
+			modRules = modData.WidgetRules;
 			GetColor = () => Color;
 		}
 

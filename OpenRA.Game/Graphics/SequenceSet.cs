@@ -11,6 +11,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using OpenRA.FileSystem;
 using OpenRA.Primitives;
 
@@ -45,9 +46,14 @@ namespace OpenRA.Graphics
 		public readonly string TileSet;
 		readonly ModData modData;
 		readonly Dictionary<string, IReadOnlyDictionary<string, ISpriteSequence>> images;
+		readonly Dictionary<ISpriteSequence, ExceptionDispatchInfo> shellmapSequences;
 		public SpriteCache SpriteCache { get; }
 
 		public SequenceSet(IReadOnlyFileSystem fileSystem, ModData modData, string tileSet, MiniYaml additionalSequences)
+			: this(fileSystem, modData, tileSet, additionalSequences, false) { }
+
+		internal SequenceSet(IReadOnlyFileSystem fileSystem, ModData modData, string tileSet, MiniYaml additionalSequences,
+			bool deferShellmapSprites)
 		{
 			this.modData = modData;
 			TileSet = tileSet;
@@ -55,10 +61,18 @@ namespace OpenRA.Graphics
 			SpriteCache = new SpriteCache(
 				fileSystem, modData.SpriteLoaders,
 				rc.SequenceBgraSheetSize, rc.SequenceIndexedSheetSize,
-				modData.SpriteCachePool,
+				deferShellmapSprites ? null : modData.SpriteCachePool,
 				overlay: (fileSystem as Map)?.Package);
 			using (new Support.PerfTimer("LoadSequences"))
 				images = Load(fileSystem, additionalSequences);
+
+			// Parse everything as usual, including current map overrides. Only the menu can
+			// defer decoding. Ordinary games and replays always resolve before entering play.
+			if (deferShellmapSprites)
+			{
+				shellmapSequences = new Dictionary<ISpriteSequence, ExceptionDispatchInfo>(ReferenceEqualityComparer.Instance);
+				SpriteCache.DeferShellmapSprites(modData.StartupCache);
+			}
 		}
 
 		public ISpriteSequence GetSequence(string image, string sequence)
@@ -69,6 +83,31 @@ namespace OpenRA.Graphics
 			if (!sequences.TryGetValue(sequence, out var seq))
 				throw new InvalidOperationException($"Image `{image}` does not have a sequence named `{sequence}`.");
 
+			if (shellmapSequences == null)
+				return seq;
+
+			if (!modData.IsOnMainThread)
+				throw new InvalidOperationException("Shellmap sprite loading requires the main thread.");
+
+			if (shellmapSequences.TryGetValue(seq, out var failure))
+			{
+				failure?.Throw();
+				return seq;
+			}
+
+			try
+			{
+				seq.ResolveSprites(SpriteCache);
+			}
+			catch (Exception ex)
+			{
+				// Resolving a composite sequence consumes each reservation in turn. A later
+				// lookup must still identify the broken source if an earlier token was used.
+				shellmapSequences.Add(seq, ExceptionDispatchInfo.Capture(ex));
+				throw;
+			}
+
+			shellmapSequences.Add(seq, null);
 			return seq;
 		}
 
@@ -109,15 +148,28 @@ namespace OpenRA.Graphics
 		/// <summary>mapLoad: see SpriteCache.LoadReservations. Only ModData.PrepareMap passes true.</summary>
 		public void LoadSprites(bool mapLoad = false)
 		{
+			if (shellmapSequences != null)
+				return;
+
 			SpriteCache.LoadReservations(modData, mapLoad);
-			foreach (var sequences in images.Values)
+			if (Game.StartupCancelled)
+				return;
+
+			// Resolving all images can still take several frames after the last sheet upload.
+			foreach (var sequences in Game.WithStartupUpdates(images.Values))
+			{
+				if (Game.StartupCancelled)
+					return;
+
 				foreach (var sequence in sequences)
 					sequence.Value.ResolveSprites(SpriteCache);
+			}
 		}
 
 		public void Dispose()
 		{
 			SpriteCache.Dispose();
+			shellmapSequences?.Clear();
 
 			// A disposed world can still hold its map. Release the per-map sequence graph,
 			// leaving shared sheet ownership with the sprite cache pool.

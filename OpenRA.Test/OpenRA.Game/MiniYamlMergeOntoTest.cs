@@ -208,6 +208,82 @@ Player:
 			Assert.That(MiniYaml.MergeOnto(prefix, [Yaml(Repair)]).WriteToString(), Is.EqualTo(Old(WithBroken(), Repair)));
 		}
 
+		[Test]
+		public void ReusedParentChecksTheCurrentInheritanceChain()
+		{
+			const string Rules =
+@"^Base:
+	Health:
+^Vehicle:
+	Inherits: ^Base
+First:
+	Inherits: ^Vehicle
+Second:
+	Inherits@direct: ^Base
+	Inherits@viaVehicle: ^Vehicle
+";
+			var error = Assert.Throws<YamlException>(() => MiniYaml.Merge([MiniYaml.FromString(Rules, "test")]));
+			Assert.That(error.Message, Does.Contain("test:4").And.Contain("^Base").And.Contain("test:8"));
+		}
+
+		[Test]
+		public void NestedParentErrorsUseTheCurrentChainEvenAfterReuse()
+		{
+			const string Rules =
+@"^Root:
+	Field: small
+^Link:
+	Nested:
+		Inherits: ^Root
+First:
+	Inherits: ^Link
+Second:
+	Inherits@0: ^Root
+	Inherits@1: ^Link
+";
+			var error = Assert.Throws<YamlException>(() => MiniYaml.Merge([MiniYaml.FromString(Rules, "base")]));
+			Assert.That(error.Message, Does.Contain("base:5").And.Contain("^Root").And.Contain("base:9"));
+		}
+
+		[Test]
+		public void TransitiveLookupsSurviveParentReuse()
+		{
+			const string Rules =
+@"^Base:
+	Health: 100
+^Vehicle:
+	Inherits: ^Base
+First:
+	Inherits: ^Vehicle
+Second:
+	Inherits: ^Vehicle
+";
+			var prefix = MiniYaml.CreateMergePrefix([Yaml(Rules)]);
+			var before = MiniYaml.MergeOnto(prefix, []);
+			var changed = MiniYaml.MergeOnto(prefix, [Yaml("^Base:\n\tHealth: 999\n")]);
+			foreach (var name in new[] { "First", "Second" })
+			{
+				Assert.That(Value(changed, name).Nodes.Single().Value.Value, Is.EqualTo("999"));
+				Assert.That(Value(before, name).Nodes.Single().Value.Value, Is.EqualTo("100"));
+			}
+		}
+
+		[Test]
+		public void RemovalSeparatesTwoRunsOfOverrides()
+		{
+			var layers = new[]
+			{
+				"World:\n\tOne: 1\n\tTwo: original\n",
+				"World:\n\tOne: 2\n",
+				"World:\n\t-One:\n",
+				"World:\n\tOne: 3\n",
+				"World:\n\tOne: 4\n"
+			};
+			var result = MiniYaml.Merge(layers.Select(Yaml)).Single().Value.Nodes;
+			Assert.That(result.Select(n => n.Key), Is.EqualTo(new[] { "Two", "One" }));
+			Assert.That(result.Last().Value.Value, Is.EqualTo("4"));
+		}
+
 		[TestCase(TestName = "MergeOnto: top-level removals and an empty prefix are left to Merge")]
 		public void LeftToMerge()
 		{

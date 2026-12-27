@@ -540,6 +540,22 @@ namespace OpenRA.Test
 			Assert.That(actual, Is.EqualTo(expected));
 		}
 
+		[TestCase(null)]
+		[TestCase("")]
+		[TestCase("   ")]
+		[TestCase(" single ")]
+		[TestCase(", ,\t, ")]
+		[TestCase("  a ,a,, b  , C\u2002,\tX Y,")]
+		public void GetValue_ImmutableStringArray(string input)
+		{
+			var actual = FieldLoader.GetValue<ImmutableArray<string>>("field", input);
+			var expected = (input ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+			Assert.That(actual.IsDefault, Is.False);
+			Assert.That(actual, Is.EqualTo(expected));
+			if (expected.Length == 0)
+				Assert.That(actual.Equals(ImmutableArray<string>.Empty), Is.True);
+		}
+
 		[TestCase(null, new int[] { })]
 		[TestCase("", new int[] { })]
 		[TestCase("1", new int[] { 1 })]
