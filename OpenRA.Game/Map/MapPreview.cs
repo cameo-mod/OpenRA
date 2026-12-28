@@ -397,11 +397,13 @@ namespace OpenRA
 				package = parentPackage.OpenPackage(Path, modData.ModFiles);
 		}
 
-		public Map ToMap()
+		public Map ToMap() => ToMap(false, default);
+
+		internal Map ToMap(bool deferShellmapSprites, CancellationToken cancellation)
 		{
 			LoadPackage();
 			using (new PerfTimer("Map"))
-				return new Map(modData, package);
+				return new Map(modData, package, deferShellmapSprites, cancellation);
 		}
 
 		IReadOnlyPackage parentPackage;
@@ -554,7 +556,7 @@ namespace OpenRA
 				if (yamlStream == null)
 					throw new FileNotFoundException("Required file map.yaml not present in this map");
 
-				yaml = new MiniYaml(null, MiniYaml.FromStream(yamlStream, $"{p.Name}:map.yaml", stringPool: cache.StringPool)).ToDictionary();
+				yaml = new MiniYaml(null, MiniYamlCache.Load(modData.StartupCache, yamlStream, $"{p.Name}:map.yaml", cache.StringPool, isMap: true)).ToDictionary();
 			}
 
 			var newData = innerData.Clone();

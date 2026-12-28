@@ -226,6 +226,32 @@ namespace OpenRA
 			return null;
 		}
 
+		/// <summary>
+		/// For editable installations, validate the package bytes even when the size and timestamps
+		/// were preserved. Loose maps use the normal UID computation over their actual component files.
+		/// </summary>
+		internal static string ContentSignatureOf(IReadOnlyPackage package, string map, out long newestMtimeTicks)
+		{
+			newestMtimeTicks = 0;
+			if (package is not Folder folder)
+				return null;
+
+			var path = Path.Combine(folder.Name, map);
+			if (!File.Exists(path))
+				return null;
+
+			try
+			{
+				newestMtimeTicks = File.GetLastWriteTimeUtc(path).Ticks;
+				using var file = File.OpenRead(path);
+				return "zip-sha256;" + Convert.ToHexString(SHA256.HashData(file));
+			}
+			catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+			{
+				return null;
+			}
+		}
+
 		/// <summary>The support-directory location of the index for one mod. Callers pass the mod id, so each mod has its own file.</summary>
 		public static string PathFor(string modId) =>
 			Path.Combine(Platform.SupportDir, "mapindex", modId ?? "unknown", "maps.index");

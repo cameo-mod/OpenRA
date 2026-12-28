@@ -160,7 +160,7 @@ namespace OpenRA
 				var syncHashesList = new List<SyncHash>();
 				var crushablesList = new List<ICrushable>();
 
-				foreach (var traitInfo in Info.TraitsInConstructOrder())
+				foreach (var traitInfo in Game.WithStartupUpdates(Info.TraitsInConstructOrder()))
 				{
 					var trait = traitInfo.Create(init);
 					AddTrait(trait);
@@ -211,7 +211,7 @@ namespace OpenRA
 			created = true;
 
 			// Make sure traits are usable for condition notifiers
-			foreach (var t in TraitsImplementing<INotifyCreated>())
+			foreach (var t in Game.WithStartupUpdates(TraitsImplementing<INotifyCreated>()))
 				t.Created(this);
 
 			var allObserverNotifiers = new HashSet<VariableObserverNotifier>();

@@ -116,6 +116,9 @@ namespace OpenRA.Server
 
 		public readonly MersenneTwister Random = new();
 		public readonly ServerType Type;
+		internal SkirmishSetup InitialSkirmish;
+		internal volatile bool SkirmishRestored;
+		internal SkirmishSetup PendingRematch;
 		public bool IsMultiplayer => Type == ServerType.Dedicated || Type == ServerType.Multiplayer;
 
 		public readonly List<Connection> Conns = [];
@@ -159,6 +162,18 @@ namespace OpenRA.Server
 		{
 			get => internalState;
 			set => internalState = value;
+		}
+
+		/// <summary>Consume the explicit local setup before any ordinary skirmish preferences are applied.</summary>
+		public bool RestoreLocalSkirmish()
+		{
+			if (Type != ServerType.Skirmish || InitialSkirmish is not { } setup)
+				return false;
+
+			InitialSkirmish = null;
+			SkirmishRestored = setup.TryRestore(LobbyInfo, Map, ChooseFreePlayerIndex);
+			Log.Write("server", SkirmishRestored ? "Restored local skirmish choices." : "Local choices no longer match the map. Using defaults.");
+			return true;
 		}
 
 		public static void SyncClientToPlayerReference(Session.Client c, PlayerReference pr)

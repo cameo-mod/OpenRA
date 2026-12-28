@@ -38,7 +38,7 @@ namespace OpenRA.FileSystem
 		readonly IReadOnlyDictionary<string, Manifest> installedMods;
 		readonly IPackageLoader[] packageLoaders;
 
-		Cache<string, List<IReadOnlyPackage>> fileIndex = new(_ => []);
+		ConcurrentCache<string, List<IReadOnlyPackage>> fileIndex = new(_ => []);
 
 		public FileSystem(string modID, IReadOnlyDictionary<string, Manifest> installedMods, IPackageLoader[] packageLoaders)
 		{
@@ -178,7 +178,7 @@ namespace OpenRA.FileSystem
 			explicitMounts.Clear();
 			modPackages.Clear();
 
-			fileIndex = new Cache<string, List<IReadOnlyPackage>>(_ => []);
+			fileIndex = new ConcurrentCache<string, List<IReadOnlyPackage>>(_ => []);
 		}
 
 		public void TrimExcess()

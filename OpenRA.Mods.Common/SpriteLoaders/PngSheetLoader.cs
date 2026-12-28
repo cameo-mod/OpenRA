@@ -105,14 +105,17 @@ namespace OpenRA.Mods.Common.SpriteLoaders
 			}
 		}
 
-		public bool TryParseSprite(Stream s, string filename, out ISpriteFrame[] frames, out TypeDictionary metadata)
+		public bool TryParseSprite(Stream s, string filename, out ISpriteFrame[] frames, out TypeDictionary metadata) =>
+			TryParseSprite(s, filename, null, out frames, out metadata);
+
+		public bool TryParseSprite(Stream s, string filename, StartupCache cache, out ISpriteFrame[] frames, out TypeDictionary metadata)
 		{
 			metadata = null;
 			frames = null;
 			if (!Png.Verify(s))
 				return false;
 
-			var png = new Png(s);
+			var png = Png.LoadSprite(s, cache);
 
 			List<Rectangle> frameRegions;
 			List<Vector2> frameOffsets;

@@ -406,7 +406,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 			var musicBin = Ui.LoadWidget("LOBBY_MUSIC_BIN", lobby.Get("TOP_PANELS_ROOT"), new WidgetArgs
 			{
 				{ "onExit", DoNothing },
-				{ "world", worldRenderer.World }
+				{ "world", worldRenderer?.World }
 			});
 			musicBin.IsVisible = () => panel == PanelType.Music;
 
@@ -632,7 +632,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 			var chatWasEnabled = chatEnabled;
 			chatEnabled =
-				worldRenderer.World.IsReplay ||
+				worldRenderer?.World.IsReplay == true ||
 				(Game.RunTime >= TextNotificationsManager.ChatDisabledUntil && TextNotificationsManager.ChatDisabledUntil != uint.MaxValue);
 
 			if (chatEnabled && !chatWasEnabled)

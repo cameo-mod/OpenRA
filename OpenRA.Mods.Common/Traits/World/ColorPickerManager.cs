@@ -190,7 +190,7 @@ namespace OpenRA.Mods.Common.Traits
 			void AddActorPreview(Widget parent)
 			{
 				var preview = parent.GetOrNull<ActorPreviewWidget>("PREVIEW");
-				if (preview == null)
+				if (preview == null || worldRenderer == null)
 					return;
 
 				if (initialFaction == null || !FactionPreviewActors.TryGetValue(initialFaction, out var actorType))
@@ -219,9 +219,9 @@ namespace OpenRA.Mods.Common.Traits
 			}
 
 			var finalColor = initialColor;
-			var colorChooser = Game.LoadWidget(worldRenderer.World, "COLOR_CHOOSER", null, new WidgetArgs()
+			var colorChooser = Game.LoadWidget(worldRenderer?.World, "COLOR_CHOOSER", null, new WidgetArgs()
 			{
-				{ "onChange", (Action<Color>)(c => { finalColor = c; OnColorPickerColorUpdate(c); }) },
+				{ "onChange", (Action<Color>)(c => { finalColor = c; OnColorPickerColorUpdate?.Invoke(c); }) },
 				{ "initialColor", initialColor },
 				{ "extraLogic", (Action<Widget>)AddActorPreview },
 			});

@@ -17,6 +17,7 @@ using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using OpenRA.FileFormats;
 using OpenRA.FileSystem;
 using OpenRA.Graphics;
@@ -373,6 +374,9 @@ namespace OpenRA
 		}
 
 		public Map(ModData modData, IReadOnlyPackage package)
+			: this(modData, package, false) { }
+
+		internal Map(ModData modData, IReadOnlyPackage package, bool deferShellmapSprites, CancellationToken cancellation = default)
 		{
 			this.modData = modData;
 			Package = package;
@@ -449,19 +453,20 @@ namespace OpenRA
 				Height.CellEntryChanged += UpdateProjection;
 			}
 
-			PostInit();
+			PostInit(deferShellmapSprites, cancellation);
 
 			Uid = ComputeUID(Package, MapFormat);
 		}
 
-		void PostInit()
+		void PostInit(bool deferShellmapSprites = false, CancellationToken cancellation = default)
 		{
 			try
 			{
 				Rules = Ruleset.Load(modData, this, Tileset, RuleDefinitions, WeaponDefinitions,
-					VoiceDefinitions, NotificationDefinitions, MusicDefinitions, ModelSequenceDefinitions);
+					VoiceDefinitions, NotificationDefinitions, MusicDefinitions, ModelSequenceDefinitions, cancellation);
 			}
-			catch (Exception e)
+			catch (Exception e) when (e is not OperationCanceledException interrupted ||
+				!cancellation.IsCancellationRequested || interrupted.CancellationToken != cancellation)
 			{
 				Log.Write("debug", $"Failed to load rules for {Title} with error");
 				Log.Write("debug", e);
@@ -470,7 +475,8 @@ namespace OpenRA
 				Rules = Ruleset.LoadDefaultsForTileSet(modData, Tileset);
 			}
 
-			Sequences = new SequenceSet(this, modData, Tileset, SequenceDefinitions);
+			cancellation.ThrowIfCancellationRequested();
+			Sequences = new SequenceSet(this, modData, Tileset, SequenceDefinitions, deferShellmapSprites);
 
 			var tl = new MPos(0, 0).ToCPos(this);
 			var br = new MPos(MapSize.Width - 1, MapSize.Height - 1).ToCPos(this);

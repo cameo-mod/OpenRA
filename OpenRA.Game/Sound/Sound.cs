@@ -107,9 +107,25 @@ namespace OpenRA
 		}
 
 		public void Initialize(ISoundLoader[] loaders, IReadOnlyFileSystem fileSystem)
+			=> Initialize(loaders, fileSystem, preserveMenuMusic: false);
+
+		internal void Initialize(ISoundLoader[] loaders, IReadOnlyFileSystem fileSystem, bool preserveMenuMusic)
 		{
-			StopMusic();
-			soundEngine.StopAllSounds();
+			if (preserveMenuMusic && music != null)
+			{
+				// A lobby can return to a menu that has already started a track. Stop
+				// cached sound effects before disposing them, without resetting that
+				// stream, its playback position, or the player's pause selection.
+				StopVideo();
+				soundEngine.StopSounds(SoundCategory.SoundEffect);
+				soundEngine.StopSounds(SoundCategory.UnitVoice);
+				soundEngine.StopSounds(SoundCategory.EVA);
+			}
+			else
+			{
+				StopMusic();
+				soundEngine.StopAllSounds();
+			}
 
 			if (sounds != null)
 				foreach (var soundSource in sounds.Values)
@@ -265,8 +281,9 @@ namespace OpenRA
 			// Song finished
 			if (MusicPlaying && music.Complete)
 			{
+				var complete = onMusicComplete;
 				StopMusic();
-				onMusicComplete();
+				complete?.Invoke();
 			}
 
 			TickSpeechNotifications();
@@ -314,21 +331,24 @@ namespace OpenRA
 		public bool MusicPlaying { get; private set; }
 		public MusicInfo CurrentMusic { get; private set; }
 
+		/// <summary>Transfer ownership of the current stream without seeking or changing its pause state.</summary>
+		public void SetMusicCompletion(Action then)
+		{
+			if (music != null)
+				onMusicComplete = then;
+		}
+
 		public void PlayMusicThen(MusicInfo m, Action then)
 		{
 			if (m == null || !m.Exists)
 				return;
 
-			onMusicComplete = then;
-
 			if (m == CurrentMusic && music != null)
-			{
-				soundEngine.PauseSound(music, false);
-				MusicPlaying = true;
-				return;
-			}
+				PlayMusic();
+			else
+				PlayMusic(m, Game.Settings.Sound.Repeat);
 
-			PlayMusic(m, Game.Settings.Sound.Repeat);
+			SetMusicCompletion(then);
 		}
 
 		public void PlayMusic(MusicInfo m, bool looped = false)
@@ -344,10 +364,7 @@ namespace OpenRA
 
 			music = LoadSound(m.Filename, Stream);
 			if (music == null)
-			{
-				onMusicComplete = null;
 				return;
-			}
 
 			CurrentMusic = m;
 			MusicPlaying = true;
@@ -376,6 +393,8 @@ namespace OpenRA
 				music = null;
 			}
 
+			// A playlist callback can keep a disposed world alive even without a stream.
+			onMusicComplete = null;
 			CurrentMusic = null;
 			MusicPlaying = false;
 		}

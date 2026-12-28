@@ -159,7 +159,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 		{
 			var ds = Game.Settings.Graphics;
 			var gs = Game.Settings.Game;
-			var world = worldRenderer.World;
+			var world = worldRenderer?.World;
 			var scrollPanel = panel.Get<ScrollPanelWidget>("SETTINGS_SCROLLPANEL");
 
 			SettingsUtils.BindCheckboxPref(panel, "SELECTIONTOOLTIP_CHECKBOX", gs, "SelectionTooltip");
@@ -175,7 +175,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 			var lightingSlider = panel.Get<SliderWidget>("TERRAIN_LIGHTING_SLIDER");
 			lightingSlider.OnChange += _ =>
 			{
-				var tl = world.WorldActor.TraitOrDefault<ITerrainLighting>();
+				var tl = world?.WorldActor.TraitOrDefault<ITerrainLighting>();
 				tl?.RefreshGlobalLighting();
 			};
 			SettingsUtils.BindCheckboxPref(panel, "LASER_GLOW_CHECKBOX", ds, "LaserGlow");
@@ -191,7 +191,8 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 			cb.OnClick = () =>
 			{
 				gs.UsePlayerStanceColors = cb.IsChecked() ^ true;
-				Player.SetupRelationshipColors(world.Players, world.LocalPlayer, worldRenderer, false);
+				if (world != null)
+					Player.SetupRelationshipColors(world.Players, world.LocalPlayer, worldRenderer, false);
 			};
 
 			if (panel.GetOrNull<CheckboxWidget>("PAUSE_SHELLMAP_CHECKBOX") != null)
@@ -257,7 +258,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 			var minResolution = viewportSizes.MinEffectiveResolution;
 			var resolution = Game.Renderer.Resolution;
-			var disableUIScale = world.Type != WorldType.Shellmap ||
+			var disableUIScale = world != null && world.Type != WorldType.Shellmap ||
 				resolution.Width * ds.UIScale < 1.25f * minResolution.Width ||
 				resolution.Height * ds.UIScale < 1.25f * minResolution.Height;
 
@@ -289,7 +290,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 			var escPressed = false;
 			var nameTextfield = panel.Get<TextFieldWidget>("PLAYERNAME");
-			nameTextfield.IsDisabled = () => world.Type != WorldType.Shellmap;
+			nameTextfield.IsDisabled = () => world != null && world.Type != WorldType.Shellmap;
 			nameTextfield.Text = Settings.SanitizedPlayerName(ps.Name);
 			nameTextfield.OnLoseFocus = () =>
 			{
@@ -318,15 +319,20 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 				return true;
 			};
 
-			var colorManager = modData.DefaultRules.Actors[SystemActors.World].TraitInfo<IColorPickerManagerInfo>();
-
 			var colorDropdown = panel.Get<DropDownButtonWidget>("PLAYERCOLOR");
-			colorDropdown.IsDisabled = () => world.Type != WorldType.Shellmap;
-			colorDropdown.OnMouseDown = _ => colorManager.ShowColorDropDown(colorDropdown, ps.Color, null, worldRenderer, color =>
+			// The catalog can finish without forcing DefaultRules. Do not re-enter a lazy
+			// rules load from an input callback while the shellmap is being prepared.
+			colorDropdown.IsDisabled = () => Game.LoadingCatalog || (Game.MenuLoading && !modData.DefaultRulesLoaded) ||
+				(world != null && world.Type != WorldType.Shellmap);
+			colorDropdown.OnMouseDown = _ =>
 			{
-				ps.Color = color;
-				Game.Settings.Save();
-			});
+				var manager = modData.DefaultRules.Actors[SystemActors.World].TraitInfo<IColorPickerManagerInfo>();
+				manager.ShowColorDropDown(colorDropdown, ps.Color, null, worldRenderer ?? Game.MenuRenderer, color =>
+				{
+					ps.Color = color;
+					Game.Settings.Save();
+				});
+			};
 			colorDropdown.Get<ColorBlockWidget>("COLORBLOCK").GetColor = () => ps.Color;
 
 			SettingsUtils.AdjustSettingsScrollPanelLayout(scrollPanel);
@@ -606,7 +612,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 					() => gs.UIScale == o,
 					() =>
 					{
-						Game.RunAfterTick(() =>
+						Game.AfterMenuFrame(() =>
 						{
 							var oldScale = gs.UIScale;
 							gs.UIScale = o;

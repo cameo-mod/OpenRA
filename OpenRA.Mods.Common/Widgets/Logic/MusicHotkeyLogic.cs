@@ -19,13 +19,9 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 	[ChromeLogicArgsHotkeys("StopMusicKey", "PauseMusicKey", "PrevMusicKey", "NextMusicKey")]
 	public class MusicHotkeyLogic : ChromeLogic
 	{
-		readonly MusicPlaylist musicPlaylist;
-
 		[ObjectCreator.UseCtor]
 		public MusicHotkeyLogic(Widget widget, ModData modData, World world, Dictionary<string, MiniYaml> logicArgs)
 		{
-			musicPlaylist = world.WorldActor.Trait<MusicPlaylist>();
-
 			var stopKey = new HotkeyReference();
 			if (logicArgs.TryGetValue("StopMusicKey", out var yaml))
 				stopKey = modData.Hotkeys[yaml.Value];
@@ -47,21 +43,25 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 			{
 				if (e.Event == KeyInputEvent.Down)
 				{
+					var musicPlaylist = Game.MenuWorld?.WorldActor.TraitOrDefault<MusicPlaylist>() ?? MusicPlaylist.MenuPlaylist;
+					if (musicPlaylist == null)
+						return false;
+
 					if (nextKey.IsActivatedBy(e))
 						musicPlaylist.Play(musicPlaylist.GetNextSong());
 					else if (prevKey.IsActivatedBy(e))
 						musicPlaylist.Play(musicPlaylist.GetPrevSong());
 					else if (stopKey.IsActivatedBy(e))
-						StopMusic();
+						StopMusic(musicPlaylist);
 					else if (pauseKey.IsActivatedBy(e))
-						PauseOrResumeMusic();
+						PauseOrResumeMusic(musicPlaylist);
 				}
 
 				return false;
 			});
 		}
 
-		void PauseOrResumeMusic()
+		static void PauseOrResumeMusic(MusicPlaylist musicPlaylist)
 		{
 			if (Game.Sound.MusicPlaying)
 				Game.Sound.PauseMusic();
@@ -73,7 +73,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 			}
 		}
 
-		void StopMusic()
+		static void StopMusic(MusicPlaylist musicPlaylist)
 		{
 			if (!musicPlaylist.CurrentSongIsBackground)
 				musicPlaylist.Stop();

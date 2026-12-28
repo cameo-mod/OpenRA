@@ -411,19 +411,20 @@ namespace OpenRA
 			if (sourcesList.Count == 0)
 				return [];
 
-			var tree = sourcesList
+			var parts = sourcesList
 				.Where(s => s != null)
 				.Select(s => s as IReadOnlyCollection<MiniYamlNode> ?? s.ToList())
-				.Select(MergeSelfPartial)
-				.Aggregate(MergePartial)
+				.Select(MergeSelfPartial);
+			var tree = MergeSources(parts)
 				.Where(n => n.Key != null)
 				.ToDictionary(n => n.Key, n => n.Value);
 
+			var context = new ResolutionContext(tree);
 			var resolved = new List<MiniYamlNode>(tree.Count);
 			var allPlain = true;
 			foreach (var kv in tree)
 			{
-				resolved.Add(new MiniYamlNode(kv.Key, ResolveTopLevel(kv.Key, kv.Value, tree, null)));
+				resolved.Add(new MiniYamlNode(kv.Key, ResolveTopLevel(kv.Key, kv.Value, context, null)));
 				allPlain &= IsPlainTopLevelKey(kv.Key);
 			}
 
@@ -433,7 +434,7 @@ namespace OpenRA
 
 			// Resolve any top-level removals or inheritance directives.
 			var nodes = new MiniYaml("", resolved);
-			var result = ResolveInherits(nodes, tree, []);
+			var result = ResolveInherits(nodes, context, []);
 			return result as List<MiniYamlNode> ?? result.ToList();
 		}
 
@@ -495,7 +496,7 @@ namespace OpenRA
 			if (parts.Count == 0)
 				return null;
 
-			var nodes = parts.Aggregate((a, b) => MergePartial(a, b));
+			var nodes = MergeSources(parts);
 			var tree = nodes.Where(n => n.Key != null).ToDictionary(n => n.Key, n => n.Value);
 			foreach (var key in tree.Keys)
 				if (!IsPlainTopLevelKey(key))
@@ -515,11 +516,11 @@ namespace OpenRA
 			lock (prefix.Sync)
 			{
 				// The same left fold as in Merge, continued from the stored partial merge. MergePartial never changes its first argument.
-				var nodes = sources
+				var parts = sources
 					.Where(s => s != null)
 					.Select(s => s as IReadOnlyCollection<MiniYamlNode> ?? s.ToList())
-					.Select(MergeSelfPartial)
-					.Aggregate(prefix.Nodes, (a, b) => MergePartial(a, b));
+					.Select(MergeSelfPartial);
+				var nodes = MergeSources(parts.Prepend(prefix.Nodes));
 
 				var same = ReferenceEquals(nodes, prefix.Nodes);
 				var tree = prefix.Tree;
@@ -533,6 +534,7 @@ namespace OpenRA
 
 				prefix.Memo ??= BuildMemo(prefix.Tree);
 
+				var context = new ResolutionContext(tree);
 				var ret = new List<MiniYamlNode>(tree.Count);
 				foreach (var kv in tree)
 				{
@@ -549,7 +551,7 @@ namespace OpenRA
 					}
 					else
 					{
-						value = ResolveTopLevel(kv.Key, kv.Value, tree, null);
+						value = ResolveTopLevel(kv.Key, kv.Value, context, null);
 						prefix.KeysResolved++;
 					}
 
@@ -562,6 +564,7 @@ namespace OpenRA
 
 		static Dictionary<string, MergePrefix.Entry> BuildMemo(Dictionary<string, MiniYaml> tree)
 		{
+			var context = new ResolutionContext(tree);
 			var memo = new Dictionary<string, MergePrefix.Entry>(tree.Count);
 			var lookups = new HashSet<string>();
 			foreach (var kv in tree)
@@ -570,7 +573,7 @@ namespace OpenRA
 				MiniYaml result;
 				try
 				{
-					result = ResolveTopLevel(kv.Key, kv.Value, tree, lookups);
+					result = ResolveTopLevel(kv.Key, kv.Value, context, lookups);
 				}
 				catch (Exception)
 				{
@@ -600,16 +603,52 @@ namespace OpenRA
 			return true;
 		}
 
+		// Many actors inherit the same large parent. Its resolved children are immutable and
+		// independent of the child unless an ancestor is already in this inheritance chain.
+		// Keep the cache local to this exact tree, including any map overrides.
+		sealed class ResolutionContext(Dictionary<string, MiniYaml> tree)
+		{
+			public readonly Dictionary<string, MiniYaml> Tree = tree;
+			readonly Dictionary<string, (IReadOnlyCollection<MiniYamlNode> Children, HashSet<string> Lookups)> parents = [];
+
+			public IReadOnlyCollection<MiniYamlNode> ResolveParent(string name, MiniYaml parent,
+				ImmutableDictionary<string, MiniYamlNode.SourceLocation> inherited, HashSet<string> lookups)
+			{
+				if (parents.TryGetValue(name, out var previous))
+				{
+					// Preserve the normal duplicate ancestor check and its source locations.
+					if (previous.Lookups.Count != 0 && previous.Lookups.Overlaps(inherited.Keys))
+						return ResolveInherits(parent, this, inherited, lookups);
+
+					lookups?.UnionWith(previous.Lookups);
+					return previous.Children;
+				}
+
+				var dependencies = new HashSet<string>();
+				try
+				{
+					var children = ResolveInherits(parent, this, inherited, dependencies);
+					parents.Add(name, (children, dependencies));
+					return children;
+				}
+				finally
+				{
+					// MergeOnto needs the full dependency set, including missing parents.
+					lookups?.UnionWith(dependencies);
+				}
+			}
+		}
+
 		// Track inheritance from parent to child, independently for sibling branches.
-		static MiniYaml ResolveTopLevel(string key, MiniYaml value, Dictionary<string, MiniYaml> tree, HashSet<string> lookups)
+		static MiniYaml ResolveTopLevel(string key, MiniYaml value, ResolutionContext context, HashSet<string> lookups)
 		{
 			var inherited = ImmutableDictionary<string, MiniYamlNode.SourceLocation>.Empty.Add(key, default);
-			var children = ResolveInherits(value, tree, inherited, lookups);
+			var children = ResolveInherits(value, context, inherited, lookups);
 			return new MiniYaml(value.Value, children);
 		}
 
 		static void MergeIntoResolved(MiniYamlNode overrideNode, List<MiniYamlNode> existingNodes, HashSet<string> existingNodeKeys,
-			Dictionary<string, MiniYaml> tree, ImmutableDictionary<string, MiniYamlNode.SourceLocation> inherited, HashSet<string> lookups, bool alreadyResolved = false)
+			ResolutionContext context, ImmutableDictionary<string, MiniYamlNode.SourceLocation> inherited, HashSet<string> lookups, bool alreadyResolved = false)
 		{
 			var existingNodeIndex = -1;
 			MiniYamlNode existingNode = null;
@@ -627,7 +666,7 @@ namespace OpenRA
 			}
 
 			var value = MergePartial(existingNode?.Value, overrideNode.Value);
-			var nodes = ResolveInherits(value, tree, inherited, lookups);
+			var nodes = ResolveInherits(value, context, inherited, lookups);
 			if (!value.Nodes.SequenceEqual(nodes))
 				value = value.WithNodes(nodes);
 
@@ -638,7 +677,7 @@ namespace OpenRA
 		}
 
 		static IReadOnlyCollection<MiniYamlNode> ResolveInherits(
-			MiniYaml node, Dictionary<string, MiniYaml> tree, ImmutableDictionary<string, MiniYamlNode.SourceLocation> inherited, HashSet<string> lookups = null)
+			MiniYaml node, ResolutionContext context, ImmutableDictionary<string, MiniYamlNode.SourceLocation> inherited, HashSet<string> lookups = null)
 		{
 			if (node.Nodes.Length == 0)
 				return node.Nodes;
@@ -652,7 +691,7 @@ namespace OpenRA
 				{
 					// MAP-RULES-LOAD-01: the names asked for decide whether a stored result may be reused (found or not).
 					lookups?.Add(n.Value.Value);
-					if (!tree.TryGetValue(n.Value.Value, out var parent))
+					if (!context.Tree.TryGetValue(n.Value.Value, out var parent))
 						throw new YamlException(
 							$"{n.Location}: Parent type `{n.Value.Value}` not found");
 
@@ -666,8 +705,8 @@ namespace OpenRA
 							$"{n.Location}: Parent type `{n.Value.Value}` was already inherited by this yaml tree at {inherited[n.Value.Value]} (note: may be from a derived tree)");
 					}
 
-					foreach (var r in ResolveInherits(parent, tree, inherited, lookups))
-						MergeIntoResolved(r, resolved, resolvedKeys, tree, inherited, lookups, alreadyResolved: true);
+					foreach (var r in context.ResolveParent(n.Value.Value, parent, inherited, lookups))
+						MergeIntoResolved(r, resolved, resolvedKeys, context, inherited, lookups, alreadyResolved: true);
 				}
 				else if (n.Key.StartsWith('-'))
 				{
@@ -677,7 +716,7 @@ namespace OpenRA
 					resolvedKeys.Remove(removed);
 				}
 				else
-					MergeIntoResolved(n, resolved, resolvedKeys, tree, inherited, lookups);
+					MergeIntoResolved(n, resolved, resolvedKeys, context, inherited, lookups);
 			}
 
 			return resolved;
@@ -777,74 +816,73 @@ namespace OpenRA
 			return new MiniYaml(overrideNodes.Value ?? existingNodes.Value, MergePartial(existingNodes.Nodes, overrideNodes.Nodes));
 		}
 
+		// Fold files in manifest order. Only the first non-empty pair needs to copy and index
+		// the left side. Later files can append to that private list without revisiting it.
+		static IReadOnlyCollection<MiniYamlNode> MergeSources(IEnumerable<IReadOnlyCollection<MiniYamlNode>> parts)
+		{
+			List<MiniYamlNode> result = null;
+			Dictionary<string, int> positions = null;
+			return parts.Aggregate((existing, next) =>
+			{
+				if (existing.Count == 0)
+					return next;
+				if (next.Count == 0)
+					return existing;
+
+				if (result == null)
+				{
+					result = new List<MiniYamlNode>(existing.Count + next.Count);
+					positions = new Dictionary<string, int>(result.Capacity);
+					AppendPartial(existing, result, positions);
+				}
+
+				AppendPartial(next, result, positions);
+				return result;
+			});
+		}
+
 		static IReadOnlyCollection<MiniYamlNode> MergePartial(IReadOnlyCollection<MiniYamlNode> existingNodes, IReadOnlyCollection<MiniYamlNode> overrideNodes)
 		{
 			if (existingNodes.Count == 0)
 				return overrideNodes;
-
 			if (overrideNodes.Count == 0)
 				return existingNodes;
 
-			var ret = new List<MiniYamlNode>(existingNodes.Count + overrideNodes.Count);
-			var plainKeys = new HashSet<string>(existingNodes.Count + overrideNodes.Count);
+			var result = new List<MiniYamlNode>(existingNodes.Count + overrideNodes.Count);
+			var positions = new Dictionary<string, int>(result.Capacity);
+			AppendPartial(existingNodes, result, positions);
+			AppendPartial(overrideNodes, result, positions);
+			return result;
+		}
 
-			foreach (var node in existingNodes)
-				MergeNode(node);
-			foreach (var node in overrideNodes)
-				MergeNode(node);
-
-			void MergeNode(MiniYamlNode node)
+		static void AppendPartial(IReadOnlyCollection<MiniYamlNode> nodes, List<MiniYamlNode> result, Dictionary<string, int> positions)
+		{
+			foreach (var node in nodes)
 			{
 				if (node.Key == null)
-					return;
+					continue;
 
-				// Append Removal nodes to the result.
-				// Therefore: we know the remainder of the method deals with a plain node.
+				// Retain both the old node and the removal. The next occurrence must stay after
+				// the removal and become the target for any later overrides.
 				if (node.Key.StartsWith('-'))
 				{
-					ret.Add(node);
-					return;
+					positions.Remove(node.Key[1..]);
+					result.Add(node);
 				}
-
-				// If no previous node with this key is present, it is new and can just be appended.
-				if (plainKeys.Add(node.Key))
+				else if (positions.TryGetValue(node.Key, out var index))
+					result[index] = node.WithValue(MergePartial(result[index].Value, node.Value));
+				else
 				{
-					ret.Add(node);
-					return;
+					positions.Add(node.Key, result.Count);
+					result.Add(node);
 				}
-
-				// A Removal node is closer than the previous node.
-				// We should not merge the new node, as the data being merged will jump before the Removal.
-				// Instead, append it so the previous node is applied, then removed, then the new node is applied.
-				var previousNodeIndex = LastIndexOfKey(ret, node.Key);
-				var previousRemovalNodeIndex = LastIndexOfKey(ret, $"-{node.Key}");
-				if (previousRemovalNodeIndex != -1 && previousRemovalNodeIndex > previousNodeIndex)
-				{
-					ret.Add(node);
-					return;
-				}
-
-				// A previous node is present with no intervening Removal.
-				// We should merge the new one into it, in place.
-				ret[previousNodeIndex] = node.WithValue(MergePartial(ret[previousNodeIndex].Value, node.Value));
 			}
-
-			return ret;
 		}
 
 		static int IndexOfKey(List<MiniYamlNode> nodes, string key)
 		{
 			// PERF: Avoid LINQ.
 			for (var i = 0; i < nodes.Count; i++)
-				if (nodes[i].Key == key)
-					return i;
-			return -1;
-		}
-
-		static int LastIndexOfKey(List<MiniYamlNode> nodes, string key)
-		{
-			// PERF: Avoid LINQ.
-			for (var i = nodes.Count - 1; i >= 0; i--)
 				if (nodes[i].Key == key)
 					return i;
 			return -1;
@@ -873,7 +911,14 @@ namespace OpenRA
 			}
 
 			var stringPool = new HashSet<string>(); // Reuse common strings in YAML
-			var yaml = files.Select(s => FromStream(fileSystem.Open(s), s, stringPool: stringPool));
+
+			// Cache source bytes from the actual mounted filesystem, including map overrides.
+			// Re-evaluate manifest order, map additions and inheritance on every load.
+			var cache = Game.MenuLoading && (fileSystem is Map || ReferenceEquals(fileSystem, Game.ModData?.DefaultFileSystem))
+				? Game.ModData.StartupCache : null;
+			var yaml = files.Select(s => cache == null
+				? FromStream(fileSystem.Open(s), s, stringPool: stringPool)
+				: MiniYamlCache.Load(cache, fileSystem.Open(s), s, stringPool));
 			if (mapRules != null && mapRules.Nodes.Length > 0)
 				yaml = yaml.Append(mapRules.Nodes);
 

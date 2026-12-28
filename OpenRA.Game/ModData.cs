@@ -42,12 +42,21 @@ namespace OpenRA
 		public readonly FrozenDictionary<string, CursorSequence> Cursors;
 
 		public ILoadScreen LoadScreen { get; }
-		public SpriteCachePool SpriteCachePool { get; private set; }
+		public StartupCache StartupCache { get; }
+		public LocalGameHistory LocalHistory { get; }
+		internal StartupRules StartupRules { get; set; }
+		Ruleset menuSounds;
+
+		/// <summary>Button sounds can be available before the gameplay rules finish loading.</summary>
+		public Ruleset WidgetRules => Game.MenuLoading && !defaultRules.IsValueCreated ?
+			menuSounds ??= Ruleset.LoadWidgetSounds(this) : DefaultRules;
+		public SpriteCachePool SpriteCachePool { get; }
 		public FS ModFiles;
 		public IReadOnlyFileSystem DefaultFileSystem => ModFiles;
 
 		readonly Lazy<Ruleset> defaultRules;
 		public Ruleset DefaultRules => defaultRules.Value;
+		public bool DefaultRulesLoaded => defaultRules.IsValueCreated;
 
 		readonly Lazy<IReadOnlyDictionary<string, ITerrainInfo>> defaultTerrainInfo;
 		public IReadOnlyDictionary<string, ITerrainInfo> DefaultTerrainInfo => defaultTerrainInfo.Value;
@@ -98,6 +107,14 @@ namespace OpenRA
 			{
 				LoadScreen = ObjectCreator.CreateObject<ILoadScreen>(Manifest.LoadScreen.Value);
 				LoadScreen.Init(Manifest, DefaultFileSystem);
+				if (LoadScreen is IStartupMenu)
+				{
+					var directory = Path.Combine(Platform.SupportDir, "Cache", Manifest.Id, "startup");
+					StartupCache = new StartupCache(directory, Game.Settings.Game.StartupCacheMiB);
+					LocalHistory = new LocalGameHistory(Path.Combine(Platform.SupportDir, "History", Manifest.Id),
+						Game.Settings.Game.OfferCrashRecovery, message => Log.Write("debug", message));
+				}
+
 				LoadScreen.Display();
 			}
 
@@ -185,25 +202,64 @@ namespace OpenRA
 
 		public void PrepareMap(Map map)
 		{
+			// Drop the resolved YAML before the much larger sprite and GPU allocations.
+			StartupRules = null;
 			LoadScreen?.Display();
 
-			// Reinitialize all our assets
+			// Keep the existing chrome sheets alive while the startup menu is drawing.
 			using (new Support.PerfTimer("PrepareMap.InitializeLoaders"))
-				InitializeLoaders(map);
+			{
+				if (Game.MenuLoading)
+				{
+					FluentProvider.Initialize(Manifest, map);
+					Game.Sound.Initialize(SoundLoaders, map, preserveMenuMusic: true);
+				}
+				else
+					InitializeLoaders(map);
+			}
+
+			// In the interactive menu, begin playback before the long sprite preparation.
+			if (Game.MenuLoading)
+			{
+				LoadMusic();
+				if (Game.StartupCancelled)
+					return;
+
+				Game.PrepareMenuMusic(map.Rules);
+
+				// A late lobby request can still bypass all sprite and world work here.
+				if (Game.LeavingStartupMenu)
+					return;
+			}
 
 			using (new Support.PerfTimer("PrepareMap.LoadSprites"))
 				map.Sequences.LoadSprites(mapLoad: true);
 
-			// Load music with map assets mounted
-			using (new Support.PerfTimer("Map.Music"))
-				foreach (var entry in map.Rules.Music)
-					entry.Value.Load(map);
+			if (!Game.MenuLoading)
+				LoadMusic();
+
+			void LoadMusic()
+			{
+				using (new Support.PerfTimer("Map.Music"))
+					foreach (var entry in map.Rules.Music)
+					{
+						if (Game.StartupCancelled)
+							return;
+
+						entry.Value.Load(map);
+						if (Game.MenuLoading)
+							Game.PumpStartupMenu();
+					}
+			}
 		}
 
 		public MiniYamlNode[][] GetRulesYaml()
 		{
+			if (StartupRules != null)
+				return StartupRules.ReadRules(DefaultFileSystem.Open);
+
 			var stringPool = new HashSet<string>(); // Reuse common strings in YAML
-			return Manifest.Rules.Select(s => MiniYaml.FromStream(DefaultFileSystem.Open(s), s, stringPool: stringPool).ToArray()).ToArray();
+			return Manifest.Rules.Select(s => MiniYamlCache.Load(StartupCache, DefaultFileSystem.Open(s), s, stringPool)).ToArray();
 		}
 
 		/// <summary>Load a cached IGlobalModData instance.</summary>
@@ -234,6 +290,8 @@ namespace OpenRA
 		public void Dispose()
 		{
 			LoadScreen?.Dispose();
+			StartupCache?.Dispose();
+			LocalHistory?.Dispose();
 			MapCache.Dispose();
 
 			SpriteCachePool?.Dispose();

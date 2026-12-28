@@ -280,6 +280,9 @@ namespace OpenRA
 
 				using (new PerfTimer(iwl.GetType().Name + ".WorldLoaded"))
 					iwl.WorldLoaded(this, wr);
+
+				if (Game.MenuLoading)
+					Game.PumpStartupMenu();
 			}
 
 			foreach (var p in Players)

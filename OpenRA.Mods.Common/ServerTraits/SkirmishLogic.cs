@@ -191,6 +191,16 @@ namespace OpenRA.Mods.Common.Server
 			if (server.Type != ServerType.Skirmish)
 				return;
 
+			if (server.RestoreLocalSkirmish())
+			{
+				// Enforce the same palette restrictions as the standard skirmish restore.
+				// Any correction prevents an automatic rematch with different settings.
+				foreach (var client in server.LobbyInfo.Clients)
+					if (client.Slot != null && !server.LobbyInfo.Slots[client.Slot].LockColor)
+						client.Color = LobbyCommands.SanitizePlayerColor(server, client.Color, client.Index);
+				return;
+			}
+
 			var skirmishSettings = server.ModData.GetSettings<SkirmishSettings>();
 			if (TryInitializeFromSettings(server, skirmishSettings, conn))
 				return;

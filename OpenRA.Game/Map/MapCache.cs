@@ -84,6 +84,7 @@ namespace OpenRA
 
 		// MAPCACHE-INDEX-01: the index of this session. Set by LoadMaps; runtime LoadMap updates it in memory; written at Dispose (never during a game).
 		MapIndex runtimeIndex;
+		bool validateMapContents;
 
 		public void LoadMaps(ModData modData)
 		{
@@ -129,6 +130,7 @@ namespace OpenRA
 			}
 
 			// MAPCACHE-INDEX-01: startup only. The persistent UID index is read here and written once after the scan (never during a game).
+			validateMapContents = modData.StartupCache != null;
 			var mapIndex = MapIndex.Load(MapIndex.PathFor(manifest.Id));
 
 			// PERF: Load the mod YAML once outside the loop, and reuse it when resolving each maps custom YAML.
@@ -138,7 +140,12 @@ namespace OpenRA
 			var rulesPass = new MapRulesPass();
 			foreach (var kv in MapLocations)
 				foreach (var map in kv.Key.Contents)
+				{
+					if (Game.StartupCancelled)
+						return;
+
 					LoadMapInternal(map, kv.Key, kv.Value, null, gridType, modDataRules, mapIndex, rulesPass);
+				}
 
 #if CAMEO_DEV_LOGGING
 			Log.Write("debug", rulesPass.DevSummary());
@@ -197,6 +204,11 @@ namespace OpenRA
 				LoadStageSampler.MapEnd();
 #endif
 			}
+			catch (OperationCanceledException) when (Game.StartupCancelled)
+			{
+				mapPackage?.Dispose();
+				throw;
+			}
 			catch (Exception e)
 			{
 #if CAMEO_DEV_LOGGING
@@ -213,9 +225,11 @@ namespace OpenRA
 		}
 
 		// MAPCACHE-INDEX-01: the UID from the index when the entry's stat signature is unchanged and not racy; otherwise the normal hash. Non-folder packages are never indexed.
-		static string ResolveIndexedUid(MapIndex index, IReadOnlyPackage package, string map, IReadOnlyPackage mapPackage)
+		string ResolveIndexedUid(MapIndex index, IReadOnlyPackage package, string map, IReadOnlyPackage mapPackage)
 		{
-			var signature = MapIndex.SignatureOf(package, map, out var newestMtimeTicks);
+			var signature = validateMapContents
+				? MapIndex.ContentSignatureOf(package, map, out var newestMtimeTicks)
+				: MapIndex.SignatureOf(package, map, out newestMtimeTicks);
 			var key = package is Folder folder ? Path.Combine(folder.Name, map) : map;
 			return index.ResolveUid(key, signature, newestMtimeTicks, () => Map.ComputeUID(mapPackage));
 		}

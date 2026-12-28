@@ -301,6 +301,8 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 				ArgumentNullException.ThrowIfNull(package);
 
 				map.Save(package);
+				if (world.Type == WorldType.Editor)
+					modData.LocalHistory?.RememberEditor(map);
 
 				var actionManager = world.WorldActor.TraitOrDefault<EditorActionManager>();
 				if (actionManager != null)

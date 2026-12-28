@@ -110,7 +110,7 @@ namespace OpenRA.Mods.Common.Widgets
 		[ObjectCreator.UseCtor]
 		public ScrollPanelWidget(ModData modData)
 		{
-			modRules = modData.DefaultRules;
+			modRules = modData.WidgetRules;
 
 			Layout = new ListLayout(this);
 

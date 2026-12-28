@@ -13,6 +13,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using OpenRA.FileSystem;
 using OpenRA.GameRules;
@@ -52,6 +53,7 @@ namespace OpenRA
 
 			foreach (var a in Actors.Values)
 			{
+				Game.CheckCatalogCancellation();
 				foreach (var t in a.TraitInfos<IRulesetLoaded>())
 				{
 					try
@@ -67,6 +69,7 @@ namespace OpenRA
 
 			foreach (var weapon in Weapons)
 			{
+				Game.CheckCatalogCancellation();
 				if (weapon.Value.Projectile is IRulesetLoaded<WeaponInfo> projectileLoaded)
 				{
 					try
@@ -104,18 +107,58 @@ namespace OpenRA
 			MiniYaml additional,
 			IReadOnlyDictionary<string, T> defaults,
 			Func<MiniYamlNode, T> makeObject,
-			Func<MiniYamlNode, bool> filterNode = null)
+			Func<MiniYamlNode, bool> filterNode = null,
+			StartupRules startupRules = null)
 		{
 			if (additional == null && defaults != null)
 				return defaults;
 
-			IEnumerable<MiniYamlNode> yamlNodes = MiniYaml.Load(fileSystem, files, additional);
+			IEnumerable<MiniYamlNode> yamlNodes = startupRules?.Load(fileSystem.Open, additional) ?? MiniYaml.Load(fileSystem, files, additional);
 
 			// Optionally, the caller can filter out elements from the loaded set of nodes. Default behavior is unfiltered.
 			if (filterNode != null)
 				yamlNodes = yamlNodes.Where(k => !filterNode(k));
 
-			return yamlNodes.ToDictionaryWithConflictLog(k => k.Key.ToLowerInvariant(), makeObject, "LoadFromManifest<" + name + ">");
+			return yamlNodes.ToDictionaryWithConflictLog(k =>
+			{
+				Game.CheckCatalogCancellation();
+				return k.Key.ToLowerInvariant();
+			}, makeObject, "LoadFromManifest<" + name + ">");
+		}
+
+		internal static Ruleset LoadWidgetSounds(ModData modData)
+		{
+			var notifications = MergeOrDefault("Manifest,Notifications", modData.DefaultFileSystem,
+				modData.Manifest.Notifications, null, null, k => new SoundInfo(k.Value));
+			return new Ruleset(new Dictionary<string, ActorInfo>(), new Dictionary<string, WeaponInfo>(),
+				new Dictionary<string, SoundInfo>(), notifications, new Dictionary<string, MusicInfo>(), null, null, null);
+		}
+
+		internal static void LoadWithProgress(Action load, Action progress, CancellationToken cancellation = default)
+		{
+			progress();
+			cancellation.ThrowIfCancellationRequested();
+
+			// Only the private actor loop is interruptible. Never cancel the task
+			// or the wait itself while the worker could still be using the map.
+			var loader = Task.Run(load, CancellationToken.None);
+			try
+			{
+				while (!loader.Wait(40, CancellationToken.None))
+					progress();
+			}
+			catch (AggregateException e) when (cancellation.IsCancellationRequested &&
+				e.InnerExceptions is [OperationCanceledException interrupted] && interrupted.CancellationToken == cancellation)
+			{
+				// Preserve the existing error path for real map failures.
+				throw new OperationCanceledException(cancellation);
+			}
+			finally
+			{
+				// Even a failing menu callback must not leave a worker using the map.
+				if (!loader.IsCompleted)
+					Task.WaitAny([loader], CancellationToken.None);
+			}
 		}
 
 		public static Ruleset LoadDefaults(ModData modData)
@@ -128,7 +171,7 @@ namespace OpenRA
 			{
 				var actors = MergeOrDefault("Manifest,Rules", fs, m.Rules, null, null,
 					k => new ActorInfo(modData.ObjectCreator, k.Key.ToLowerInvariant(), k.Value),
-					filterNode: n => n.Key.StartsWith(ActorInfo.AbstractActorPrefix));
+					filterNode: n => n.Key.StartsWith(ActorInfo.AbstractActorPrefix), startupRules: modData.StartupRules);
 
 				var weapons = MergeOrDefault("Manifest,Weapons", fs, m.Weapons, null, null,
 					k => new WeaponInfo(k.Value));
@@ -153,16 +196,7 @@ namespace OpenRA
 			}
 
 			if (modData.IsOnMainThread)
-			{
-				modData.HandleLoadingProgress();
-
-				var loader = new Task(LoadRuleset);
-				loader.Start();
-
-				// Animate the loadscreen while we wait
-				while (!loader.Wait(40))
-					modData.HandleLoadingProgress();
-			}
+				LoadWithProgress(LoadRuleset, modData.HandleLoadingProgress);
 			else
 				LoadRuleset();
 
@@ -181,15 +215,28 @@ namespace OpenRA
 			MiniYaml mapRules, MiniYaml mapWeapons, MiniYaml mapVoices, MiniYaml mapNotifications,
 			MiniYaml mapMusic, MiniYaml mapModelSequences)
 		{
+			return Load(modData, fileSystem, tileSet, mapRules, mapWeapons, mapVoices, mapNotifications, mapMusic, mapModelSequences, default);
+		}
+
+		internal static Ruleset Load(ModData modData, IReadOnlyFileSystem fileSystem, string tileSet,
+			MiniYaml mapRules, MiniYaml mapWeapons, MiniYaml mapVoices, MiniYaml mapNotifications,
+			MiniYaml mapMusic, MiniYaml mapModelSequences, CancellationToken cancellation)
+		{
 			var m = modData.Manifest;
 			var dr = modData.DefaultRules;
 
 			Ruleset ruleset = null;
 			void LoadRuleset()
 			{
+				// Only interrupt construction of private actor definitions. Once ruleset
+				// callbacks start, they can touch shared defaults and must finish as a unit.
 				var actors = MergeOrDefault("Rules", fileSystem, m.Rules, mapRules, dr.Actors,
-					k => new ActorInfo(modData.ObjectCreator, k.Key.ToLowerInvariant(), k.Value),
-					filterNode: n => n.Key.StartsWith(ActorInfo.AbstractActorPrefix));
+					k =>
+					{
+						cancellation.ThrowIfCancellationRequested();
+						return new ActorInfo(modData.ObjectCreator, k.Key.ToLowerInvariant(), k.Value);
+					},
+					filterNode: n => n.Key.StartsWith(ActorInfo.AbstractActorPrefix), startupRules: modData.StartupRules);
 
 				var weapons = MergeOrDefault("Weapons", fileSystem, m.Weapons, mapWeapons, dr.Weapons,
 					k => new WeaponInfo(k.Value));
@@ -215,20 +262,12 @@ namespace OpenRA
 					modelSequences = MergeOrDefault("ModelSequences", fileSystem, m.ModelSequences, mapModelSequences, dr.ModelSequences,
 						k => k);
 
+				cancellation.ThrowIfCancellationRequested();
 				ruleset = new Ruleset(actors, weapons, voices, notifications, music, playlists, terrainInfo, modelSequences);
 			}
 
 			if (modData.IsOnMainThread)
-			{
-				modData.HandleLoadingProgress();
-
-				var loader = new Task(LoadRuleset);
-				loader.Start();
-
-				// Animate the loadscreen while we wait
-				while (!loader.Wait(40))
-					modData.HandleLoadingProgress();
-			}
+				LoadWithProgress(LoadRuleset, modData.HandleLoadingProgress, cancellation);
 			else
 				LoadRuleset();
 

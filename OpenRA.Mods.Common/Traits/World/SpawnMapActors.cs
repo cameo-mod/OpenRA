@@ -49,6 +49,8 @@ namespace OpenRA.Mods.Common.Traits
 				var actor = world.CreateActor(true, actorReference);
 				Actors[kv.Key] = actor;
 				LastMapActorID = actor.ActorID;
+				if (Game.MenuLoading)
+					Game.PumpStartupMenu();
 			}
 		}
 

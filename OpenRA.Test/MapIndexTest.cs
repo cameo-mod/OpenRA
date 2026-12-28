@@ -190,6 +190,26 @@ namespace OpenRA.Test
 		}
 
 		[Test]
+		public void ContentSignatureDetectsReplacedArchiveWithIdenticalFileStats()
+		{
+			using var folder = new Folder(dir);
+			const string name = "duel.oramap";
+			var path = Path.Combine(dir, name);
+			File.WriteAllBytes(path, [1, 2, 3]);
+			var stamp = File.GetLastWriteTimeUtc(path);
+			var signature = MapIndex.ContentSignatureOf(folder, name, out var before);
+			Assert.That(signature, Is.Not.Null);
+			Assert.That(MapIndex.ContentSignatureOf(folder, name, out _), Is.EqualTo(signature));
+
+			File.WriteAllBytes(path, [3, 2, 1]);
+			File.SetLastWriteTimeUtc(path, stamp);
+			Assert.That(MapIndex.ContentSignatureOf(folder, name, out var after), Is.Not.EqualTo(signature));
+			Assert.That(after, Is.EqualTo(before));
+			Directory.CreateDirectory(Path.Combine(dir, "loose"));
+			Assert.That(MapIndex.ContentSignatureOf(folder, "loose", out _), Is.Null);
+		}
+
+		[Test]
 		public void G_FolderSignatureChangesWhenAFileInsideChangesEvenIfTheFolderDoesNot()
 		{
 			var folder = new Folder(dir);

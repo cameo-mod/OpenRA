@@ -64,7 +64,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 			var escPressed = false;
 			var nameTextfield = widget.Get<TextFieldWidget>("PLAYERNAME");
-			nameTextfield.IsDisabled = () => worldRenderer.World.Type != WorldType.Shellmap;
+			nameTextfield.IsDisabled = () => worldRenderer != null && worldRenderer.World.Type != WorldType.Shellmap;
 			nameTextfield.Text = Settings.SanitizedPlayerName(playerSettings.Name);
 
 			var itchIntegration = modData.GetOrCreate<ItchIntegration>();
@@ -135,15 +135,20 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 			SettingsUtils.BindCheckboxPref(widget, "EDGESCROLL_CHECKBOX", gameSettings, "ViewportEdgeScroll");
 
-			var colorManager = modData.DefaultRules.Actors[SystemActors.World].TraitInfo<IColorPickerManagerInfo>();
-
 			var colorDropdown = widget.Get<DropDownButtonWidget>("PLAYERCOLOR");
-			colorDropdown.IsDisabled = () => worldRenderer.World.Type != WorldType.Shellmap;
-			colorDropdown.OnMouseDown = _ => colorManager.ShowColorDropDown(colorDropdown, playerSettings.Color, null, worldRenderer, color =>
+			colorDropdown.IsDisabled = () => worldRenderer != null && worldRenderer.World.Type != WorldType.Shellmap;
+			colorDropdown.OnMouseDown = _ => Game.WhenMenuReady(() =>
 			{
-				playerSettings.Color = color;
-				Game.Settings.Save();
-			});
+				if (Ui.CurrentWindow() != widget)
+					return;
+
+				var manager = modData.DefaultRules.Actors[SystemActors.World].TraitInfo<IColorPickerManagerInfo>();
+				manager.ShowColorDropDown(colorDropdown, playerSettings.Color, null, worldRenderer ?? Game.MenuRenderer, color =>
+				{
+					playerSettings.Color = color;
+					Game.Settings.Save();
+				});
+			}, MenuRequest.Panel);
 			colorDropdown.Get<ColorBlockWidget>("COLORBLOCK").GetColor = () => playerSettings.Color;
 
 			var viewportSizes = modData.GetOrCreate<WorldViewportSizes>();
@@ -160,7 +165,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 			var minResolution = viewportSizes.MinEffectiveResolution;
 			var resolution = Game.Renderer.Resolution;
-			var disableUIScale = worldRenderer.World.Type != WorldType.Shellmap ||
+			var disableUIScale = worldRenderer != null && worldRenderer.World.Type != WorldType.Shellmap ||
 				resolution.Width * graphicSettings.UIScale < 1.25f * minResolution.Width ||
 				resolution.Height * graphicSettings.UIScale < 1.25f * minResolution.Height;
 
@@ -170,6 +175,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 
 			widget.Get<ButtonWidget>("CONTINUE_BUTTON").OnClick = () =>
 			{
+				Game.CancelMenuAction();
 				gameSettings.IntroductionPromptVersion = IntroductionVersion;
 				Game.Settings.Save();
 				Ui.CloseWindow();

@@ -101,7 +101,7 @@ namespace OpenRA.Mods.Common.Widgets.Logic
 					container.Id = panel.Key;
 					panelContainer.AddChild(container);
 
-					Game.LoadWidget(worldRenderer.World, panel.Key, container, new WidgetArgs()
+					Game.LoadWidget(worldRenderer?.World, panel.Key, container, new WidgetArgs()
 					{
 						{ "settingsLogic", this },
 						{ "registerPanel", (Action<string, string, Func<Widget, Func<bool>>, Func<Widget, Action>>)RegisterSettingsPanel },

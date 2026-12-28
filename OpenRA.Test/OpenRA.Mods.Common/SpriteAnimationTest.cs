@@ -15,6 +15,7 @@ using System.Collections.Generic;
 using System.Numerics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using NUnit.Framework;
 using OpenRA.Graphics;
 using OpenRA.Mods.Common.Terrain;
@@ -28,7 +29,7 @@ namespace OpenRA.Test
 	[TestFixture]
 	sealed class SpriteAnimationTest
 	{
-		sealed class Sequence(string name, int length, int tick, Sprite[] frames = null) : ISpriteSequence
+		sealed class Sequence(string name, int length, int tick, Sprite[] frames = null, Action resolve = null) : ISpriteSequence
 		{
 			public string Name => name;
 			public int Length => length;
@@ -39,7 +40,7 @@ namespace OpenRA.Test
 			public Rectangle Bounds => default;
 			public bool IgnoreWorldTint => false;
 			public float Scale => 1;
-			public void ResolveSprites(SpriteCache cache) => throw new NotSupportedException();
+			public void ResolveSprites(SpriteCache cache) => resolve?.Invoke();
 			public Sprite GetSprite(int frame) => throw new NotSupportedException();
 			public Sprite GetSprite(int frame, WAngle facing) => frames[frame];
 			public (Sprite Sprite, WAngle Rotation) GetSpriteWithRotation(int frame, WAngle facing) => throw new NotSupportedException();
@@ -59,6 +60,41 @@ namespace OpenRA.Test
 		}
 
 		const BindingFlags Fields = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+
+		[Test]
+		public void DeferredSequenceResolvesOnceAndRethrowsTheOriginalError()
+		{
+			var mod = (ModData)RuntimeHelpers.GetUninitializedObject(typeof(ModData));
+			typeof(ModData).GetField("initialThreadId", Fields).SetValue(mod, Environment.CurrentManagedThreadId);
+			var sequences = (SequenceSet)RuntimeHelpers.GetUninitializedObject(typeof(SequenceSet));
+			var attempts = 0;
+			var loaded = 0;
+			var ok = new Sequence("idle", 1, 40, resolve: () => loaded++);
+			var failure = new InvalidOperationException("missing second sprite");
+			var broken = new Sequence("fire", 1, 40, resolve: () =>
+			{
+				attempts++;
+				throw failure;
+			});
+
+			typeof(SequenceSet).GetField("modData", Fields).SetValue(sequences, mod);
+			typeof(SequenceSet).GetField("shellmapSequences", Fields).SetValue(sequences,
+				new Dictionary<ISpriteSequence, ExceptionDispatchInfo>(ReferenceEqualityComparer.Instance));
+			typeof(SequenceSet).GetField("images", Fields).SetValue(sequences,
+				new Dictionary<string, IReadOnlyDictionary<string, ISpriteSequence>>
+				{
+					["unit"] = new Dictionary<string, ISpriteSequence> { ["idle"] = ok, ["fire"] = broken }
+				});
+
+			for (var i = 0; i < 2; i++)
+			{
+				Assert.That(sequences.GetSequence("unit", "idle"), Is.SameAs(ok));
+				Assert.That(Assert.Throws<InvalidOperationException>(() => sequences.GetSequence("unit", "fire")), Is.SameAs(failure));
+			}
+
+			Assert.That(attempts, Is.EqualTo(1));
+			Assert.That(loaded, Is.EqualTo(1));
+		}
 
 		static Actor MakeActor(out RenderSprites sprites, out HashSet<Actor> updates, Sprite[] frames = null)
 		{

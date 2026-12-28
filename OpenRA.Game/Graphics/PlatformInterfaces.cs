@@ -73,6 +73,10 @@ namespace OpenRA
 
 		IHardwareCursor CreateHardwareCursor(string name, Size size, byte[] data, int2 hotspot, bool pixelDouble);
 		void SetHardwareCursor(IHardwareCursor cursor);
+
+		/// <summary>Display the platform pointer until the mod palettes are loaded.</summary>
+		void ShowDefaultCursor() { }
+
 		void SetWindowTitle(string title);
 		void SetRelativeMouseMode(bool mode);
 		void SetScaleModifier(float scale);
