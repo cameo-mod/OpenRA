@@ -30,6 +30,7 @@ namespace OpenRA
 	public sealed class World : IDisposable
 	{
 		internal readonly TraitDictionary TraitDict = new();
+		internal Actor.ObserverBuilder AvailableObserverBuilder;
 		readonly SortedDictionary<uint, Actor> actors = [];
 		readonly List<IEffect> effects = [];
 		readonly List<IEffect> unpartitionedEffects = [];
@@ -667,6 +668,7 @@ namespace OpenRA
 			syncedEffects.Clear();
 			actors.Clear();
 			TraitDict.Clear();
+			AvailableObserverBuilder = null;
 
 			GameOver = () => { };
 			ActorAdded = _ => { };

@@ -87,8 +87,48 @@ namespace OpenRA
 
 		public WRot Orientation => facing?.Orientation ?? WRot.None;
 
+		// Registration needs mutable groups and a separate, deduplicated list for
+		// initial notifications. The world can reuse both once this actor is ready.
+		internal sealed class ObserverBuilder
+		{
+			public readonly HashSet<VariableObserverNotifier> Initial = [];
+			public readonly Dictionary<string, List<VariableObserverNotifier>> Groups = [];
+			readonly Stack<List<VariableObserverNotifier>> free = [];
+			public int Count { get; private set; }
+
+			public void Add(string variable, VariableObserverNotifier notify)
+			{
+				ref var group = ref CollectionsMarshal.GetValueRefOrAddDefault(Groups, variable, out _);
+				group ??= free.TryPop(out var list) ? list : [];
+				group.Add(notify);
+				Count++;
+			}
+
+			public void Notify(Actor actor, string condition)
+			{
+				if (Groups.TryGetValue(condition, out var group))
+					foreach (var notify in group)
+						notify(actor, actor.readOnlyConditionCache);
+			}
+
+			public void Clear()
+			{
+				Initial.Clear();
+				foreach (var group in Groups.Values)
+				{
+					group.Clear();
+					free.Push(group);
+				}
+
+				Groups.Clear();
+				Count = 0;
+			}
+		}
+
 		/// <summary>Observers in registration order, only for conditions that have listeners.</summary>
-		readonly Dictionary<string, List<VariableObserverNotifier>> conditionStates = [];
+		readonly Dictionary<string, (int Start, int End)> conditionStates = [];
+		VariableObserverNotifier[] conditionObservers;
+		ObserverBuilder collectingObservers;
 
 		/// <summary>Each granted condition receives a unique token that is used when revoking.</summary>
 		readonly Dictionary<int, string> conditionTokens = [];
@@ -214,25 +254,7 @@ namespace OpenRA
 			foreach (var t in Game.WithStartupUpdates(TraitsImplementing<INotifyCreated>()))
 				t.Created(this);
 
-			var allObserverNotifiers = new HashSet<VariableObserverNotifier>();
-			foreach (var provider in TraitsImplementing<IObservesVariables>())
-			{
-				foreach (var variableUser in provider.GetVariableObservers())
-				{
-					allObserverNotifiers.Add(variableUser.Notifier);
-					foreach (var variable in variableUser.Variables)
-					{
-						conditionStates.GetOrAdd(variable, static _ => new List<VariableObserverNotifier>()).Add(variableUser.Notifier);
-
-						// Keep grants from construction and INotifyCreated, including any already revoked to zero.
-						conditionCache.TryAdd(variable, 0);
-					}
-				}
-			}
-
-			// Update all traits with their initial condition state
-			foreach (var notify in allObserverNotifiers)
-				notify(this, readOnlyConditionCache);
+			InitializeObservers();
 
 			// TODO: Other traits may need initialization after being notified of initial condition state.
 
@@ -586,15 +608,88 @@ namespace OpenRA
 
 		#region Conditions
 
+		void InitializeObservers()
+		{
+			// A callback may construct another actor. Take the builder out of
+			// circulation until the last initial notification has returned.
+			var builder = World.AvailableObserverBuilder ?? new ObserverBuilder();
+			World.AvailableObserverBuilder = null;
+			collectingObservers = builder;
+
+			try
+			{
+				// Preserve any registrations from an earlier initialization.
+				foreach (var (variable, range) in conditionStates)
+					for (var i = range.Start; i < range.End; i++)
+						builder.Add(variable, conditionObservers[i]);
+
+				void Register(string variable, VariableObserverNotifier notify)
+				{
+					builder.Add(variable, notify);
+
+					// Keep earlier grants, including any already revoked to zero.
+					conditionCache.TryAdd(variable, 0);
+				}
+
+				foreach (var provider in TraitsImplementing<IObservesVariables>())
+					foreach (var observer in provider.GetVariableObservers())
+					{
+						builder.Initial.Add(observer.Notifier);
+
+						// VariableExpression stores symbols in a HashSet. Walk that set
+						// without boxing its enumerator. Custom providers keep their iterator.
+						if (observer.Variables is HashSet<string> variables && variables.GetType() == typeof(HashSet<string>))
+						{
+							foreach (var variable in variables)
+								Register(variable, observer.Notifier);
+						}
+						else
+							foreach (var variable in observer.Variables)
+								Register(variable, observer.Notifier);
+					}
+
+				// The finished actor needs only a contiguous range per variable.
+				conditionStates.Clear();
+				conditionStates.EnsureCapacity(builder.Groups.Count);
+				conditionObservers = builder.Count == 0 ? [] : new VariableObserverNotifier[builder.Count];
+				var offset = 0;
+				foreach (var (variable, group) in builder.Groups)
+				{
+					group.CopyTo(conditionObservers, offset);
+					conditionStates.Add(variable, (offset, offset + group.Count));
+					offset += group.Count;
+				}
+
+				collectingObservers = null;
+				foreach (var notify in builder.Initial)
+					notify(this, readOnlyConditionCache);
+			}
+			finally
+			{
+				collectingObservers = null;
+				builder.Clear();
+				World.AvailableObserverBuilder = builder;
+			}
+		}
+
 		void UpdateConditionState(string condition, int delta)
 		{
 			// conditionTokens has already accepted the new token or removed a valid one.
 			// Update the count before any callback, which may itself grant or revoke conditions.
 			CollectionsMarshal.GetValueRefOrAddDefault(conditionCache, condition, out _) += delta;
 
-			if (created && conditionStates.TryGetValue(condition, out var notifiers))
-				foreach (var notify in notifiers)
-					notify(this, readOnlyConditionCache);
+			if (!created)
+				return;
+
+			// A provider can change conditions before the remaining providers register.
+			if (collectingObservers != null)
+				collectingObservers.Notify(this, condition);
+			else if (conditionStates.TryGetValue(condition, out var range))
+			{
+				var observers = conditionObservers;
+				for (var i = range.Start; i < range.End; i++)
+					observers[i](this, readOnlyConditionCache);
+			}
 		}
 
 		/// <summary>

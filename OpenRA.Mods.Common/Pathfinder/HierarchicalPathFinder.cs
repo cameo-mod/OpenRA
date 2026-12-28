@@ -360,6 +360,10 @@ namespace OpenRA.Mods.Common.Pathfinder
 					!customMovementLayers[gridLayer].EnabledForLocomotor(locomotor.Info)))
 					continue;
 
+				// Prepare eligible layers while building the graph, before the first unit moves.
+				if (gridLayer != 0)
+					locomotor.PrepareBlockingCache(gridLayer);
+
 				var grid = GetGrid(new CPos(gridX, gridY, gridLayer), mapBounds);
 				for (var y = gridY; y < grid.BottomRight.Y; y++)
 				{
@@ -609,8 +613,7 @@ namespace OpenRA.Mods.Common.Pathfinder
 		void RequireBlockingRefreshInCell(CPos cell)
 		{
 			var cellHasBlockingActor = false;
-			var actors = actorMap.GetActorsAt(cell);
-			foreach (var actor in actors)
+			foreach (var actor in new ActorMap.CellActors(actorMap, cell))
 			{
 				if (ActorIsBlocking(actor) && ActorCellIsBlocking(actor, cell))
 				{
@@ -1141,6 +1144,7 @@ namespace OpenRA.Mods.Common.Pathfinder
 			HashSet<CPos> sources, List<CPos> unpathableNodes)
 		{
 			var nodeForCostLookup = new Dictionary<CPos, CPos>(estimatedSearchSize);
+			var nodesAlongPath = new List<CPos>();
 			var graph = (SparsePathGraph)abstractSearch.Graph;
 			return (cell, knownAccessible) =>
 			{
@@ -1195,7 +1199,9 @@ namespace OpenRA.Mods.Common.Pathfinder
 				// Expand the abstract search only if we have yet to get a route to the abstract cell.
 				if (info.Status != CellStatus.Closed)
 				{
-					abstractSearch.TargetPredicate = c => c == abstractCell;
+					// Capture only when the abstract search needs to expand. Most lookups are already closed.
+					var target = abstractCell;
+					abstractSearch.TargetPredicate = c => c == target;
 					if (!abstractSearch.ExpandToTarget())
 						throw new Exception(
 							"The abstract path should never be searched for an unreachable point. " +
@@ -1215,7 +1221,7 @@ namespace OpenRA.Mods.Common.Pathfinder
 				// This will provide a better estimate. Cache these results as they are expensive to calculate.
 				if (!nodeForCostLookup.TryGetValue(abstractNode, out var abstractNodeForCost))
 				{
-					abstractNodeForCost = AbstractNodeForCost(graph, abstractCell, abstractNode);
+					abstractNodeForCost = AbstractNodeForCost(graph, abstractCell, abstractNode, nodesAlongPath);
 					nodeForCostLookup.Add(abstractNode, abstractNodeForCost);
 				}
 
@@ -1230,7 +1236,7 @@ namespace OpenRA.Mods.Common.Pathfinder
 		/// As this node can be reached directly we can target it instead
 		/// of the original node to provide a better cost estimate.
 		/// </summary>
-		CPos AbstractNodeForCost(SparsePathGraph graph, CPos abstractCell, CPos abstractNode)
+		CPos AbstractNodeForCost(SparsePathGraph graph, CPos abstractCell, CPos abstractNode, List<CPos> abstractNodesAlongPath)
 		{
 			// We currently have the next abstract node along our path.
 			// This means we can create a distance estimate for our current
@@ -1248,7 +1254,7 @@ namespace OpenRA.Mods.Common.Pathfinder
 			// when the highway is going to navigate it around an obstacle.
 			// When the heuristic weight is >100%, this greatly improves the resulting path.
 			// As when the weight is higher we may never get a chance to check for the shorter direct path.
-			var abstractNodesAlongPath = new List<CPos>();
+			abstractNodesAlongPath.Clear();
 			while (true)
 			{
 				var previousAbstractNode = graph[abstractNode].PreviousNode;

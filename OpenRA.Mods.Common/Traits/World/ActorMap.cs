@@ -345,6 +345,37 @@ namespace OpenRA.Mods.Common.Traits
 			IEnumerator IEnumerable.GetEnumerator() { return GetEnumerator(); }
 		}
 
+		// The occupancy lists are also scanned for every pathfinder on a cell change.
+		// Keep those immediate loops on the stack, preserving custom map enumerators.
+		internal readonly struct CellActors(IActorMap source, CPos cell)
+		{
+			public Enumerator GetEnumerator() => new(source, cell);
+
+			public struct Enumerator : IDisposable
+			{
+				ActorsAtEnumerator actors;
+				readonly IEnumerator<Actor> fallback;
+
+				public Enumerator(IActorMap map, CPos cell)
+				{
+					if (map.GetType() != typeof(ActorMap))
+					{
+						fallback = map.GetActorsAt(cell).GetEnumerator();
+						return;
+					}
+
+					var actorMap = (ActorMap)map;
+					var uv = cell.ToMPos(actorMap.map);
+					var layer = actorMap.influence[cell.Layer];
+					actors = new ActorsAtEnumerator(layer.Contains(uv) ? layer[uv] : null);
+				}
+
+				public readonly Actor Current => fallback != null ? fallback.Current : actors.Current;
+				public bool MoveNext() => fallback != null ? fallback.MoveNext() : actors.MoveNext();
+				public readonly void Dispose() => fallback?.Dispose();
+			}
+		}
+
 		public IEnumerable<Actor> GetActorsAt(CPos a)
 		{
 			// PERF: Custom enumerator for efficiency - using `yield` is slower.
@@ -414,6 +445,26 @@ namespace OpenRA.Mods.Common.Traits
 					return (SubCell)i;
 
 			return SubCell.Invalid;
+		}
+
+		// Skip iterator and predicate allocations in empty cells. Other map implementations
+		// and out-of-bounds cells must go through their normal queries.
+		internal static bool IsKnownClear(IActorMap actorMap, CPos cell, Actor ignore = null)
+		{
+			if (actorMap.GetType() != typeof(ActorMap))
+				return false;
+
+			var actors = (ActorMap)actorMap;
+			var uv = cell.ToMPos(actors.map);
+			var layer = actors.influence[cell.Layer];
+			if (!layer.Contains(uv))
+				return false;
+
+			for (var node = layer[uv]; node != null; node = node.Next)
+				if (node.Actor != ignore)
+					return false;
+
+			return true;
 		}
 
 		// NOTE: always includes transients with influence

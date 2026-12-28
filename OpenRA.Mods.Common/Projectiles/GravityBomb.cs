@@ -152,18 +152,23 @@ namespace OpenRA.Mods.Common.Projectiles
 
 				var palette = wr.Palette(paletteName);
 
+				SpriteRenderable shadow, image;
 				if (info.Shadow)
 				{
 					var dat = world.Map.DistanceAboveTerrain(pos);
 					var shadowPos = pos - new WVec(0, 0, dat.Length);
-					foreach (var r in anim.Render(shadowPos, palette))
-						yield return ((IModifyableRenderable)r)
-							.WithTint(shadowColor, ((IModifyableRenderable)r).TintModifiers | TintModifiers.ReplaceColor)
-							.WithAlpha(shadowAlpha);
+					(shadow, image) = anim.RenderPair(shadowPos, palette);
+					if (shadow != null)
+						yield return shadow.WithReplacedColor(shadowColor, shadowAlpha);
+
+					yield return image.WithReplacedColor(shadowColor, shadowAlpha);
 				}
 
-				foreach (var r in anim.Render(pos, palette))
-					yield return r;
+				(shadow, image) = anim.RenderPair(pos, palette);
+				if (shadow != null)
+					yield return shadow;
+
+				yield return image;
 			}
 		}
 	}

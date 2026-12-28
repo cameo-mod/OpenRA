@@ -154,13 +154,15 @@ namespace OpenRA.Mods.Common.Activities
 
 		(bool AlreadyAtDestination, List<CPos> Path) EvalPath(BlockedByActor check)
 		{
-			var (alreadyAtDestination, path) = getPath(check);
+			var (alreadyAtDestination, source) = getPath(check);
 #if CAMEO_DEV_LOGGING
 			if (OpenRA.Support.MoveSearchMetrics.Active)
-				OpenRA.Support.MoveSearchMetrics.Current.RawLength = path.Count;
+				OpenRA.Support.MoveSearchMetrics.Current.RawLength = source.Count;
 #endif
-			path = path.TakeWhile(a => a != mobile.ToCell).ToList();
-			return (alreadyAtDestination, path);
+			// The caller may retain the path or return a shared empty list. Keep a private, mutable prefix.
+			ArgumentNullException.ThrowIfNull(source);
+			var end = source.IndexOf(mobile.ToCell);
+			return (alreadyAtDestination, source.GetRange(0, end < 0 ? source.Count : end));
 		}
 
 		protected override void OnFirstRun(Actor self)
@@ -335,9 +337,16 @@ namespace OpenRA.Mods.Common.Activities
 					// If there is a free cell next to the blocker that is a similar or closer distance to the
 					// destination then we can probably nudge or path around it.
 					var blockerDistSq = (nextCell - destination.Value).LengthSquared;
-					var nudgeOrRepath = CVec.Directions
-						.Select(d => nextCell + d)
-						.Any(c => c != self.Location && (c - destination.Value).LengthSquared <= blockerDistSq && mobile.CanEnterCell(c, ignoreActor));
+					var nudgeOrRepath = false;
+					foreach (var direction in CVec.Directions)
+					{
+						var c = nextCell + direction;
+						if (c != self.Location && (c - destination.Value).LengthSquared <= blockerDistSq && mobile.CanEnterCell(c, ignoreActor))
+						{
+							nudgeOrRepath = true;
+							break;
+						}
+					}
 
 					if (!nudgeOrRepath)
 					{

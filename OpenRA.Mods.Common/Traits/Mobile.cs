@@ -394,43 +394,40 @@ namespace OpenRA.Mods.Common.Traits
 
 		public CPos? GetAdjacentEnterableCell(CPos nextCell, Func<CPos, bool> preferToAvoid = null)
 		{
-			var availCells = new List<CPos>();
+			Span<CPos> cells = stackalloc CPos[CVec.Directions.Length];
+			var count = 0;
 			foreach (var direction in CVec.Directions)
 			{
 				var p = ToCell + direction;
 				if (CanEnterCell(p) && CanStayInCell(p) && (preferToAvoid == null || !preferToAvoid(p)))
-					availCells.Add(p);
+					cells[count++] = p;
 			}
 
-			CPos? newCell = null;
-			if (availCells.Count > 0)
-				newCell = availCells.Random(self.World.SharedRandom);
-
-			return newCell;
+			return count == 0 ? null : cells[self.World.SharedRandom.Next(count)];
 		}
 
 		public CPos? GetAdjacentCell(CPos nextCell, Func<CPos, bool> preferToAvoid = null)
 		{
 			var newCell = GetAdjacentEnterableCell(nextCell, preferToAvoid);
-			if (newCell == null)
-			{
-				var notStupidCells = new List<CPos>();
-				foreach (var direction in CVec.Directions)
-				{
-					var p = ToCell + direction;
-					if (p != nextCell && p != ToCell)
-						notStupidCells.Add(p);
-				}
+			if (newCell != null)
+				return newCell;
 
-				var cellInfo = notStupidCells
-					.SelectMany(c => self.World.ActorMap.GetActorsAt(c).Where(IsMovable),
-						(c, a) => new { Cell = c, Actor = a })
-					.RandomOrDefault(self.World.SharedRandom);
-				if (cellInfo != null)
-					newCell = cellInfo.Cell;
+			// Keep one candidate per movable actor so shared cells retain their original weight.
+			List<CPos> candidates = null;
+			var origin = ToCell;
+			foreach (var direction in CVec.Directions)
+			{
+				var p = origin + direction;
+				var actorMap = self.World.ActorMap;
+				if (p == nextCell || p == origin || ActorMap.IsKnownClear(actorMap, p))
+					continue;
+
+				foreach (var actor in actorMap.GetActorsAt(p))
+					if (IsMovable(actor))
+						(candidates ??= []).Add(p);
 			}
 
-			return newCell;
+			return candidates?.Random(self.World.SharedRandom);
 		}
 
 		static bool IsMovable(Actor otherActor)
@@ -603,19 +600,34 @@ namespace OpenRA.Mods.Common.Traits
 			if (!self.IsAtGroundLevel())
 				return;
 
-			CrushAction(self, (notifyCrushed) => notifyCrushed.OnCrush);
+			CrushAction(self, warn: false);
 		}
 
-		void CrushAction(Actor self, Func<INotifyCrushed, Action<Actor, Actor, BitSet<CrushClass>>> action)
+		void CrushAction(Actor self, bool warn)
 		{
-			var crushables = self.World.ActorMap.GetActorsAt(ToCell, ToSubCell).Where(a => a != self)
-				.SelectMany(a => a.Crushables.Select(t => new TraitPair<ICrushable>(a, t)));
+			var actorMap = self.World.ActorMap;
+			if (ActorMap.IsKnownClear(actorMap, ToCell, self))
+				return;
 
-			// Only crush actors that are on the ground level
-			foreach (var crushable in crushables)
-				if (crushable.Trait.CrushableBy(crushable.Actor, self, Info.LocomotorInfo.Crushes) && crushable.Actor.IsAtGroundLevel())
-					foreach (var notifyCrushed in crushable.Actor.TraitsImplementing<INotifyCrushed>())
-						action(notifyCrushed)(crushable.Actor, self, Info.LocomotorInfo.Crushes);
+			foreach (var actor in actorMap.GetActorsAt(ToCell, ToSubCell))
+			{
+				if (actor == self)
+					continue;
+
+				foreach (var crushable in actor.Crushables)
+				{
+					if (!crushable.CrushableBy(actor, self, Info.LocomotorInfo.Crushes) || !actor.IsAtGroundLevel())
+						continue;
+
+					foreach (var notify in actor.TraitsImplementing<INotifyCrushed>())
+					{
+						if (warn)
+							notify.WarnCrush(actor, self, Info.LocomotorInfo.Crushes);
+						else
+							notify.OnCrush(actor, self, Info.LocomotorInfo.Crushes);
+					}
+				}
+			}
 		}
 
 		public void AddInfluence()
@@ -825,7 +837,7 @@ namespace OpenRA.Mods.Common.Traits
 			if (!self.IsAtGroundLevel())
 				return;
 
-			CrushAction(self, (notifyCrushed) => notifyCrushed.WarnCrush);
+			CrushAction(self, warn: true);
 		}
 
 		public bool HasResponsiveStopRequest => ResponsiveStopRequested;

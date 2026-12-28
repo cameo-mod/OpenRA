@@ -250,7 +250,7 @@ namespace OpenRA.Mods.Common.Pathfinder
 		/// using the A* algorithm (A-star) and returns that node.
 		/// </summary>
 		/// <returns>The most promising node of the iteration.</returns>
-		CPos Expand()
+		CPos Expand(ref List<GraphConnection> connections)
 		{
 #if CAMEO_DEV_LOGGING
 			if (OpenRA.Support.MoveSearchMetrics.Active)
@@ -261,7 +261,12 @@ namespace OpenRA.Mods.Common.Pathfinder
 			var currentInfo = Graph[currentMinNode];
 			Graph[currentMinNode] = new CellInfo(CellStatus.Closed, currentInfo.CostSoFar, currentInfo.EstimatedTotalCost, currentInfo.PreviousNode);
 
-			foreach (var connection in Graph.GetConnections(currentMinNode, TargetPredicate))
+			// Only dense graphs may reuse this traversal's list. Sparse edges belong to the caller.
+			connections = Graph is DensePathGraph dense
+				? dense.GetConnections(currentMinNode, TargetPredicate, connections)
+				: Graph.GetConnections(currentMinNode, TargetPredicate);
+
+			foreach (var connection in connections)
 			{
 				// Calculate the cost up to that point
 				var costSoFarToNeighbor = currentInfo.CostSoFar + connection.Cost;
@@ -315,8 +320,9 @@ namespace OpenRA.Mods.Common.Pathfinder
 		/// </remarks>
 		public bool ExpandToTarget()
 		{
+			List<GraphConnection> connections = null;
 			while (CanExpand())
-				if (TargetPredicate(Expand()))
+				if (TargetPredicate(Expand(ref connections)))
 					return true;
 
 			return false;
@@ -329,8 +335,9 @@ namespace OpenRA.Mods.Common.Pathfinder
 		public List<CPos> ExpandAll()
 		{
 			var consideredCells = new List<CPos>();
+			List<GraphConnection> connections = null;
 			while (CanExpand())
-				consideredCells.Add(Expand());
+				consideredCells.Add(Expand(ref connections));
 			return consideredCells;
 		}
 
@@ -340,9 +347,10 @@ namespace OpenRA.Mods.Common.Pathfinder
 		/// </summary>
 		public List<CPos> FindPath()
 		{
+			List<GraphConnection> connections = null;
 			while (CanExpand())
 			{
-				var p = Expand();
+				var p = Expand(ref connections);
 				if (TargetPredicate(p))
 					return MakePath(Graph, p);
 			}
@@ -373,17 +381,19 @@ namespace OpenRA.Mods.Common.Pathfinder
 		/// </summary>
 		public static List<CPos> FindBidiPath(PathSearch first, PathSearch second)
 		{
+			List<GraphConnection> firstConnections = null;
+			List<GraphConnection> secondConnections = null;
 			while (first.CanExpand() && second.CanExpand())
 			{
 				// make some progress on the first search
-				var p = first.Expand();
+				var p = first.Expand(ref firstConnections);
 				var pInfo = second.Graph[p];
 				if (pInfo.Status == CellStatus.Closed &&
 					pInfo.CostSoFar != PathGraph.PathCostForInvalidPath)
 					return MakeBidiPath(first, second, p);
 
 				// make some progress on the second search
-				var q = second.Expand();
+				var q = second.Expand(ref secondConnections);
 				var qInfo = first.Graph[q];
 				if (qInfo.Status == CellStatus.Closed &&
 					qInfo.CostSoFar != PathGraph.PathCostForInvalidPath)

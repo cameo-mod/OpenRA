@@ -56,14 +56,33 @@ namespace OpenRA.Mods.Common.Traits.Render
 
 			var renderables = r.ToList();
 			var height = self.World.Map.DistanceAboveTerrain(self.CenterPosition).Length;
-			var shadowSprites = renderables.Where(s => !s.IsDecoration && s is IModifyableRenderable)
-				.Select(ma => ((IModifyableRenderable)ma).WithTint(shadowColor, ((IModifyableRenderable)ma).TintModifiers | TintModifiers.ReplaceColor)
-					.WithAlpha(shadowAlpha)
-					.OffsetBy(info.Offset - new WVec(0, 0, height))
-					.WithZOffset(ma.ZOffset + height + info.ZOffset)
-					.AsDecoration());
+			return WithShadows(renderables, height);
+		}
 
-			return shadowSprites.Concat(renderables);
+		IEnumerable<IRenderable> WithShadows(List<IRenderable> renderables, int height)
+		{
+			foreach (var item in renderables)
+			{
+				if (item.IsDecoration || item is not IModifyableRenderable r)
+					continue;
+
+				if (r.GetType() == typeof(SpriteRenderable))
+				{
+					yield return ((SpriteRenderable)r).AsShadow(info.Offset - new WVec(0, 0, height),
+						r.ZOffset + height + info.ZOffset, shadowColor, shadowAlpha);
+				}
+				else
+				{
+					yield return r.WithTint(shadowColor, r.TintModifiers | TintModifiers.ReplaceColor)
+						.WithAlpha(shadowAlpha)
+						.OffsetBy(info.Offset - new WVec(0, 0, height))
+						.WithZOffset(r.ZOffset + height + info.ZOffset)
+						.AsDecoration();
+				}
+			}
+
+			foreach (var item in renderables)
+				yield return item;
 		}
 
 		IEnumerable<Rectangle> IRenderModifier.ModifyScreenBounds(Actor self, WorldRenderer wr, IEnumerable<Rectangle> bounds)
@@ -74,7 +93,16 @@ namespace OpenRA.Mods.Common.Traits.Render
 			var boundsList = bounds.ToList();
 			var height = self.World.Map.DistanceAboveTerrain(self.CenterPosition).Length;
 			var offset = wr.ScreenPxOffset(info.Offset - new WVec(0, 0, height));
-			return boundsList.Concat(boundsList.Select(r => new Rectangle(r.X + offset.X, r.Y + offset.Y, r.Width, r.Height)));
+			return WithShadowBounds(boundsList, offset);
+		}
+
+		static IEnumerable<Rectangle> WithShadowBounds(List<Rectangle> bounds, int2 offset)
+		{
+			foreach (var r in bounds)
+				yield return r;
+
+			foreach (var r in bounds)
+				yield return new Rectangle(r.X + offset.X, r.Y + offset.Y, r.Width, r.Height);
 		}
 	}
 }

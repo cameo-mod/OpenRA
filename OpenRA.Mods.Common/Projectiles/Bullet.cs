@@ -203,7 +203,6 @@ namespace OpenRA.Mods.Common.Projectiles
 		int length;
 		int ticks, smokeTicks;
 		int remainingBounces;
-		List<Animation> trailItems = new List<Animation>();
 
 		protected bool FlightLengthReached => ticks >= length;
 
@@ -385,10 +384,11 @@ namespace OpenRA.Mods.Common.Projectiles
 			if (info.ContrailLength > 0)
 				yield return contrail;
 
-			foreach (var r in RenderProjectileStreak(wr))
-				yield return r;
+			if (projectileStreakLength > 0)
+				foreach (var r in RenderProjectileStreak(wr))
+					yield return r;
 
-			if (FlightLengthReached)
+			if (FlightLengthReached || Animation == null)
 				yield break;
 
 			foreach (var r in RenderAnimation(wr))
@@ -397,9 +397,6 @@ namespace OpenRA.Mods.Common.Projectiles
 
 		IEnumerable<IRenderable> RenderProjectileStreak(WorldRenderer wr)
 		{
-			if (projectileStreakLength <= 0)
-				yield break;
-
 			var nextPos = WPos.LerpQuadratic(source, target, angle, Math.Min(ticks, length), length);
 			var movement = nextPos - pos;
 			var movementLength = movement.Length;
@@ -447,18 +444,23 @@ namespace OpenRA.Mods.Common.Projectiles
 
 				var palette = wr.Palette(paletteName);
 
+				SpriteRenderable shadow, image;
 				if (info.Shadow)
 				{
 					var dat = world.Map.DistanceAboveTerrain(pos);
 					var shadowPos = pos - new WVec(0, 0, dat.Length);
-					foreach (var r in Animation.Render(shadowPos, palette))
-						yield return ((IModifyableRenderable)r)
-							.WithTint(shadowColor, ((IModifyableRenderable)r).TintModifiers | TintModifiers.ReplaceColor)
-							.WithAlpha(shadowAlpha);
+					(shadow, image) = Animation.RenderPair(shadowPos, palette);
+					if (shadow != null)
+						yield return shadow.WithReplacedColor(shadowColor, shadowAlpha);
+
+					yield return image.WithReplacedColor(shadowColor, shadowAlpha);
 				}
 
-				foreach (var r in Animation.Render(pos, palette))
-					yield return r;
+				(shadow, image) = Animation.RenderPair(pos, palette);
+				if (shadow != null)
+					yield return shadow;
+
+				yield return image;
 			}
 		}
 

@@ -19,7 +19,7 @@ namespace OpenRA.Mods.Common.Pathfinder
 	{
 		const int MaxPoolSize = 4;
 		readonly Lock poolLock = new();
-		readonly Stack<CellLayer<CellInfo>> pool = new(MaxPoolSize);
+		readonly Stack<SearchLayer> pool = new(MaxPoolSize);
 		readonly Map map;
 
 		public CellInfoLayerPool(Map map)
@@ -32,9 +32,9 @@ namespace OpenRA.Mods.Common.Pathfinder
 			return new PooledCellInfoLayer(this);
 		}
 
-		CellLayer<CellInfo> GetLayer()
+		SearchLayer GetLayer()
 		{
-			CellLayer<CellInfo> layer = null;
+			SearchLayer layer = null;
 			lock (poolLock)
 				if (pool.Count > 0)
 					layer = pool.Pop();
@@ -43,24 +43,81 @@ namespace OpenRA.Mods.Common.Pathfinder
 			// we don't need to initialize the values in the layer,
 			// we can just clear them to the defaults.
 			if (layer == null)
-				layer = new CellLayer<CellInfo>(map);
+				layer = new SearchLayer(map);
 			else
 				layer.Clear();
 
 			return layer;
 		}
 
-		void ReturnLayer(CellLayer<CellInfo> layer)
+		void ReturnLayer(SearchLayer layer)
 		{
 			lock (poolLock)
 				if (pool.Count < MaxPoolSize)
 					pool.Push(layer);
 		}
 
+		sealed class SearchLayer
+		{
+			// A CellInfo is 16 bytes. Clearing layers smaller than 64 KiB is already cheap.
+			const int MinimumTrackedCells = 4096;
+
+			// All writes must go through the cell indexer so that CellEntryChanged sees them.
+			public readonly CellLayer<CellInfo> Cells;
+			readonly CPos[] writes;
+			readonly Action<CPos> recordWrite;
+			int count;
+
+			public SearchLayer(Map map)
+			{
+				Cells = new CellLayer<CellInfo>(map);
+				var area = map.MapSize.Width * map.MapSize.Height;
+				if (area < MinimumTrackedCells)
+					return;
+
+				// Keep the write log within 1/64 of the cell storage. Duplicates are harmless.
+				// Fall back to a full clear once the log fills.
+				writes = new CPos[area / 16];
+				recordWrite = RecordWrite;
+				Cells.CellEntryChanged += recordWrite;
+			}
+
+			void RecordWrite(CPos pos)
+			{
+				writes[count++] = pos;
+				if (count == writes.Length)
+					Cells.CellEntryChanged -= recordWrite;
+			}
+
+			public void Clear()
+			{
+				if (writes == null)
+				{
+					Cells.Clear();
+					return;
+				}
+
+				if (count == 0)
+					return;
+
+				if (count == writes.Length)
+					Cells.Clear();
+				else
+				{
+					Cells.CellEntryChanged -= recordWrite;
+					for (var i = 0; i < count; i++)
+						Cells[writes[i]] = default;
+				}
+
+				count = 0;
+				Cells.CellEntryChanged += recordWrite;
+			}
+		}
+
 		public sealed class PooledCellInfoLayer : IDisposable
 		{
 			CellInfoLayerPool layerPool;
-			List<CellLayer<CellInfo>> layers = [];
+			List<SearchLayer> layers = [];
 
 			public PooledCellInfoLayer(CellInfoLayerPool layerPool)
 			{
@@ -71,7 +128,7 @@ namespace OpenRA.Mods.Common.Pathfinder
 			{
 				var layer = layerPool.GetLayer();
 				layers.Add(layer);
-				return layer;
+				return layer.Cells;
 			}
 
 			public void Dispose()
