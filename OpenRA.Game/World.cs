@@ -493,6 +493,7 @@ namespace OpenRA
 		public void TickRender(WorldRenderer wr)
 		{
 			ApplyToActorsWithTraitTimed<ITickRender>((actor, trait) => trait.TickRender(wr, actor), "Render");
+			wr.PaletteModifiersAdvanced();
 			var spatialStart = SimAgg.Begin();
 			ScreenMap.TickRender();
 			SimAgg.End(spatialStart, SimPass.Spatial, ScreenMap);

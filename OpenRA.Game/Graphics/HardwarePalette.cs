@@ -21,6 +21,9 @@ namespace OpenRA.Graphics
 		public ITexture ColorShifts { get; }
 
 		public int Height { get; private set; }
+
+		/// <summary>Set when a palette was added, replaced or color-shifted since the last <see cref="ApplyModifiers"/>.</summary>
+		public bool Stale { get; private set; } = true;
 		readonly Dictionary<string, ImmutablePalette> palettes = [];
 		readonly Dictionary<string, MutablePalette> mutablePalettes = [];
 		readonly Dictionary<string, int> indices = [];
@@ -63,6 +66,7 @@ namespace OpenRA.Graphics
 			// that do not have a color-shift applied. This provides a quick shortcut to avoid querying the
 			// color-shift texture for every pixel only to find that most are not shifted.
 			var index = palettes.Count + 1;
+			Stale = true;
 			indices.Add(name, index);
 			palettes.Add(name, p);
 
@@ -94,6 +98,7 @@ namespace OpenRA.Graphics
 			else
 				throw new InvalidOperationException($"Palette `{name}` does not exist");
 			CopyBufferToTexture();
+			Stale = true;
 		}
 
 		public void SetColorShift(string name, float hueOffset, float satOffset, float valueMultiplier, float minHue, float maxHue)
@@ -104,6 +109,7 @@ namespace OpenRA.Graphics
 			colorShiftBuffer[8 * index + 4] = hueOffset;
 			colorShiftBuffer[8 * index + 5] = satOffset;
 			colorShiftBuffer[8 * index + 6] = valueMultiplier;
+			Stale = true;
 		}
 
 		public bool HasColorShift(string name)
@@ -139,6 +145,8 @@ namespace OpenRA.Graphics
 		{
 			foreach (var mod in paletteMods)
 				mod.AdjustPalette(mutablePalettes);
+
+			Stale = false;
 
 			// Update our texture with the changes.
 			CopyModifiablePalettesToBuffer();
